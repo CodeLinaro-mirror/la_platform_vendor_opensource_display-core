@@ -50,10 +50,12 @@ class DisplayPluggable : public DisplayBase, HWEventHandler, DppsPropIntf {
  public:
   DisplayPluggable(DisplayEventHandler *event_handler,
                    sdm::MultiCoreInstance<uint32_t, HWInfoInterface *> hw_info_intf,
-                   BufferAllocator *buffer_allocator, CompManager *comp_manager);
+                   BufferAllocator *buffer_allocator, CompManager *comp_manager,
+                   std::shared_ptr<IPCIntf> ipc_intf);
   DisplayPluggable(DisplayId display_id, DisplayEventHandler *event_handler,
                    sdm::MultiCoreInstance<uint32_t, HWInfoInterface *> hw_info_intf,
-                   BufferAllocator *buffer_allocator, CompManager *comp_manager);
+                   BufferAllocator *buffer_allocator, CompManager *comp_manager,
+                   std::shared_ptr<IPCIntf> ipc_intf);
   DisplayError Init() override;
   DisplayError Deinit() override;
   DisplayError Prepare(LayerStack *layer_stack) override;
@@ -151,7 +153,7 @@ class DisplayPluggable : public DisplayBase, HWEventHandler, DppsPropIntf {
   void SetDeferredFpsConfig();
   DisplayError SendPanelIdToParserManager();
   DisplayError SetupDemura();
-  DisplayError SetupDemuraT0Primary();
+  DisplayError SetupDemuraT0();
   int SetDemuraIntfStatus(bool enable, int current_idx = kDemuraDefaultIdx);
   DisplayError SetDisplayStateForDemuraTn(DisplayState state);
   DisplayError SetupCorrectionLayer();
@@ -204,6 +206,7 @@ class DisplayPluggable : public DisplayBase, HWEventHandler, DppsPropIntf {
   int demura_current_idx_ = -1;
   std::shared_ptr<DemuraParserManagerIntf> pm_intf_ = nullptr;
   bool demura_allowed_ = false;
+  std::shared_ptr<IPCIntf> ipc_intf_ = nullptr;
   float cached_brightness_ = 0.0f;
   bool pending_brightness_ = false;
   bool demura_calib_files_reloaded_ = false;

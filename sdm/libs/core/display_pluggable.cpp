@@ -51,15 +51,19 @@ static uint64_t GetTimeInMs(struct timespec ts) {
 
 DisplayPluggable::DisplayPluggable(DisplayEventHandler *event_handler,
                                    sdm::MultiCoreInstance<uint32_t, HWInfoInterface *> hw_info_intf,
-                                   BufferAllocator *buffer_allocator, CompManager *comp_manager)
+                                   BufferAllocator *buffer_allocator, CompManager *comp_manager,
+                                   std::shared_ptr<IPCIntf> ipc_intf)
     : DisplayBase(kPluggable, event_handler, kDevicePluggable, buffer_allocator, comp_manager,
-                  hw_info_intf) {}
+                  hw_info_intf),
+      ipc_intf_(ipc_intf) {}
 
 DisplayPluggable::DisplayPluggable(DisplayId display_id, DisplayEventHandler *event_handler,
                                    sdm::MultiCoreInstance<uint32_t, HWInfoInterface *> hw_info_intf,
-                                   BufferAllocator *buffer_allocator, CompManager *comp_manager)
+                                   BufferAllocator *buffer_allocator, CompManager *comp_manager,
+                                   std::shared_ptr<IPCIntf> ipc_intf)
     : DisplayBase(display_id, kPluggable, event_handler, kDevicePluggable, buffer_allocator,
-                  comp_manager, hw_info_intf) {}
+                  comp_manager, hw_info_intf),
+      ipc_intf_(ipc_intf) {}
 
 DisplayError DisplayPluggable::Init() {
   ClientLock lock(disp_mutex_);
@@ -193,16 +197,12 @@ DisplayError DisplayPluggable::Init() {
 
   int enable_demura = 0;
   Debug::Get()->GetProperty(ENABLE_DEMURA, &enable_demura);
-  if (enable_demura && IsPrimaryDisplay()) {
-    error = SetupDemuraT0Primary();
+  if (enable_demura) {
+    error = SetupDemuraT0();
     if (error != kErrorNone) {
-      DLOGE("Failed to setup DemuraT0 on primary pluggable display %d-%d, error %d",
-            display_id_, display_type_, error);
-      error = kErrorNone;
+      DLOGE("Failed to setup DemuraT0 on %s pluggable display %d-%d, error %d",
+            IsPrimaryDisplay() ? "primary" : "secondary", display_id_, display_type_, error);
     }
-  } else if (enable_demura) {
-    DLOGI("Skipping DemuraT0 setup on non-primary pluggable display %d-%d", display_id_,
-          display_type_);
   }
 
   current_refresh_rate_ = client_ctx_.hw_panel_info.max_fps;
@@ -2031,23 +2031,48 @@ DisplayError DisplayPluggable::SetupDemura() {
   DemuraInputConfig input_cfg;
   input_cfg.secure_session = false;
   std::string brightness_base;
-  dpu_core_mux_->GetPanelBrightnessBasePath(&brightness_base);
+  DisplayError error = dpu_core_mux_->GetPanelBrightnessBasePath(&brightness_base);
+  if (error != kErrorNone) {
+    DLOGE("Failed to get brightness path for Demura on Display %d-%d, error %d", display_id_,
+          display_type_, error);
+    return error;
+  }
   input_cfg.brightness_path = brightness_base + "brightness";
 
+  std::bitset<32> core_id_map = std::bitset<32>(core_id_);
+  size_t resource_list_count = 0;
+  for (size_t core_id = 0; core_id < core_id_map.size(); core_id++) {
+    if (core_id_map[core_id]) {
+      resource_list_count = core_id + 1;
+    }
+  }
+
   std::vector<FetchResourceList> fetch_resource_lists;
-  fetch_resource_lists.resize(core_count_);
-  comp_manager_->GetDemuraFetchResources(display_comp_ctx_, &fetch_resource_lists);
-  auto fetch_resource_list = fetch_resource_lists[0];
-  for (auto &fetch_resource : fetch_resource_list) {
-    int index = std::get<1>(fetch_resource);
-    input_cfg.resources.set(index);
+  fetch_resource_lists.resize(resource_list_count);
+  error = comp_manager_->GetDemuraFetchResources(display_comp_ctx_, &fetch_resource_lists);
+  if (error != kErrorNone) {
+    DLOGE("Failed to get Demura fetch resources on Display %d-%d, error %d", display_id_,
+          display_type_, error);
+    return error;
+  }
+  for (size_t core_id = 0; core_id < fetch_resource_lists.size(); core_id++) {
+    for (auto &fetch_resource : fetch_resource_lists[core_id]) {
+      int index = std::get<1>(fetch_resource);
+      if (index < 0 || static_cast<size_t>(index) >= input_cfg.resources.size()) {
+        DLOGE("Invalid Demura resource index %d for core %zu on Display %d-%d", index, core_id,
+              display_id_, display_type_);
+        return kErrorResources;
+      }
+      input_cfg.resources.set(index);
+    }
   }
 
 #ifdef TRUSTED_VM
   input_cfg.secure_session = true;
 #endif
   input_cfg.panel_id = panel_id_;
-  DLOGI("DemuraT0 primary pluggable panel id %" PRIu64, input_cfg.panel_id);
+  DLOGI("DemuraT0 %s pluggable panel id %" PRIu64,
+        IsPrimaryDisplay() ? "primary" : "secondary", input_cfg.panel_id);
   input_cfg.panel_name = client_ctx_.hw_panel_info.panel_name;
   input_cfg.display_intf = this;
 
@@ -2061,38 +2086,50 @@ DisplayError DisplayPluggable::SetupDemura() {
   demura_ = std::move(demura);
   if (demura_->Init() != 0) {
     DLOGE("Unable to initialize Demura on Display %d-%d", display_id_, display_type_);
+    demura_.reset();
     return kErrorUndefined;
   }
 
   if (SetupCorrectionLayer() != kErrorNone) {
     DLOGE("Unable to setup Demura layer on Display %d-%d", display_id_, display_type_);
+    demura_->Deinit();
+    demura_.reset();
     return kErrorUndefined;
   }
 
   if (SetDemuraIntfStatus(true)) {
+    demura_->Deinit();
+    demura_.reset();
     return kErrorUndefined;
   }
 
   demura_current_idx_ = kDemuraDefaultIdx;
   comp_manager_->SetDemuraStatusForDisplay(display_id_, true);
   demura_intended_ = true;
-  DLOGI("Enabled Demura Core on primary pluggable display!");
+  DLOGI("Enabled Demura Core on %s pluggable display!",
+        IsPrimaryDisplay() ? "primary" : "secondary");
 
   return kErrorNone;
 }
 
-DisplayError DisplayPluggable::SetupDemuraT0Primary() {
+DisplayError DisplayPluggable::SetupDemuraT0() {
   if (!pf_factory_ || !prop_intf_) {
-    DLOGW("Panel feature factory is not available for primary pluggable DemuraT0");
+    DLOGW("Panel feature factory is not available for pluggable DemuraT0");
     return kErrorNone;
   }
 
   int value = 0;
-  Debug::Get()->GetProperty(DISABLE_DEMURA_PRIMARY, &value);
+  bool is_primary = IsPrimaryDisplay();
+  if (is_primary) {
+    Debug::Get()->GetProperty(DISABLE_DEMURA_PRIMARY, &value);
+  } else {
+    Debug::Get()->GetProperty(DISABLE_DEMURA_SECONDARY, &value);
+  }
   if (value > 0) {
     comp_manager_->FreeDemuraFetchResources(display_id_);
     comp_manager_->SetDemuraStatusForDisplay(display_id_, false);
-    DLOGI("DemuraT0 primary pluggable setup disabled by property");
+    DLOGI("DemuraT0 %s pluggable setup disabled by property",
+          is_primary ? "primary" : "secondary");
     return kErrorNone;
   } else if (value < 0) {
     return kErrorUndefined;
@@ -2100,12 +2137,21 @@ DisplayError DisplayPluggable::SetupDemuraT0Primary() {
 
   int panel_id_word = 0;
   uint64_t panel_id = 0;
-  Debug::Get()->GetProperty(DEMURA_PRIMARY_PANEL_OVERRIDE_LOW, &panel_id_word);
+  if (is_primary) {
+    Debug::Get()->GetProperty(DEMURA_PRIMARY_PANEL_OVERRIDE_LOW, &panel_id_word);
+  } else {
+    Debug::Get()->GetProperty(DEMURA_SECONDARY_PANEL_OVERRIDE_LOW, &panel_id_word);
+  }
   panel_id = static_cast<uint32_t>(panel_id_word);
   panel_id_word = 0;
-  Debug::Get()->GetProperty(DEMURA_PRIMARY_PANEL_OVERRIDE_HIGH, &panel_id_word);
+  if (is_primary) {
+    Debug::Get()->GetProperty(DEMURA_PRIMARY_PANEL_OVERRIDE_HIGH, &panel_id_word);
+  } else {
+    Debug::Get()->GetProperty(DEMURA_SECONDARY_PANEL_OVERRIDE_HIGH, &panel_id_word);
+  }
   panel_id |= (static_cast<uint64_t>(static_cast<uint32_t>(panel_id_word)) << 32);
-  DLOGI("panel override total value for primary pluggable display 0x%" PRIx64, panel_id);
+  DLOGI("panel override total value for %s pluggable display 0x%" PRIx64,
+        is_primary ? "primary" : "secondary", panel_id);
 
   PanelFeaturePropertyInfo info;
   if (!panel_id) {
@@ -2113,15 +2159,17 @@ DisplayError DisplayPluggable::SetupDemuraT0Primary() {
     info.prop_id = kPanelFeatureDemuraPanelId;
     int ret = prop_intf_->GetPanelFeature(&info);
     if (ret) {
-      DLOGE("Failed to get Demura panel id for primary pluggable display, error = %d", ret);
+      DLOGE("Failed to get Demura panel id for %s pluggable display, error = %d",
+            is_primary ? "primary" : "secondary", ret);
       return kErrorUndefined;
     }
   }
   panel_id_ = panel_id;
-  DLOGI("primary pluggable DemuraT0 panel_id 0x%" PRIx64, panel_id_);
+  DLOGI("%s pluggable DemuraT0 panel_id 0x%" PRIx64,
+        is_primary ? "primary" : "secondary", panel_id_);
 
   if (!pm_intf_) {
-    pm_intf_ = pf_factory_->CreateDemuraParserManager(nullptr, buffer_allocator_);
+    pm_intf_ = pf_factory_->CreateDemuraParserManager(ipc_intf_, buffer_allocator_);
     if (!pm_intf_) {
       DLOGE("Failed to create Parser Manager intf");
       return kErrorResources;
@@ -2136,7 +2184,8 @@ DisplayError DisplayPluggable::SetupDemuraT0Primary() {
 
   DisplayError error = SendPanelIdToParserManager();
   if (error != kErrorNone) {
-    DLOGE("Failed to setup parser manager for primary pluggable DemuraT0, error %d", error);
+    DLOGE("Failed to setup parser manager for %s pluggable DemuraT0, error %d",
+          is_primary ? "primary" : "secondary", error);
     return error;
   }
 
@@ -2188,23 +2237,27 @@ DisplayError DisplayPluggable::SetupDemuraT0Primary() {
   }
 #endif
 
-  DLOGI("Primary pluggable Demura enable allowed %d", demura_allowed_);
+  DLOGI("%s pluggable Demura enable allowed %d", is_primary ? "Primary" : "Secondary",
+        demura_allowed_);
   if (demura_allowed_) {
     error = SetupSPR();
     if (error != kErrorNone) {
-      DLOGE("Failed to setup SPR dependency for primary pluggable demura T0, error %d", error);
+      DLOGE("Failed to setup SPR dependency for %s pluggable demura T0, error %d",
+            is_primary ? "primary" : "secondary", error);
       return error;
     }
 
     error = HandleSPR();
     if (error != kErrorNone) {
-      DLOGE("Failed to query SPR dependency for primary pluggable demura T0, error %d", error);
+      DLOGE("Failed to query SPR dependency for %s pluggable demura T0, error %d",
+            is_primary ? "primary" : "secondary", error);
       return error;
     }
 
     error = SetupDemura();
     if (error != kErrorNone) {
-      DLOGE("Failed to setup primary pluggable demura T0, error %d", error);
+      DLOGE("Failed to setup %s pluggable demura T0, error %d",
+            is_primary ? "primary" : "secondary", error);
       return error;
     }
   }

@@ -254,7 +254,7 @@ DisplayError CoreImpl::CreateDisplay(SDMDisplayType type, DisplayEventHandler *e
       break;
     case kPluggable:
       display_base = new DisplayPluggable(event_handler, hw_info_intf_, buffer_allocator_,
-                                          &comp_mgr_);
+                                          &comp_mgr_, ipc_intf_);
       break;
     case kVirtual:
       display_base = new DisplayVirtual(event_handler, hw_info_intf_, buffer_allocator_,
@@ -329,7 +329,7 @@ DisplayError CoreImpl::CreateDisplay(int32_t display_id, DisplayEventHandler *ev
       break;
     case kPluggable:
       display_base = new DisplayPluggable(disp_id, event_handler, hw_info_intf,
-                                          buffer_allocator_, &comp_mgr_);
+                                          buffer_allocator_, &comp_mgr_, ipc_intf_);
       break;
     case kVirtual:
       display_base = new DisplayVirtual(disp_id, event_handler, hw_info_intf,
@@ -655,7 +655,9 @@ DisplayError CoreImpl::ReserveDemuraResources(
   int secondary_off = 0;
   int available_blocks = 0;
 
-  available_blocks = hw_resource_[0].demura_count;
+  for (const auto &hw_resource : hw_resource_) {
+    available_blocks += hw_resource.demura_count;
+  }
   Debug::Get()->GetProperty(DISABLE_DEMURA_PRIMARY, &primary_off);
   Debug::Get()->GetProperty(DISABLE_DEMURA_SECONDARY, &secondary_off);
 
@@ -673,7 +675,7 @@ DisplayError CoreImpl::ReserveDemuraResources(
 
     available_blocks -= r->second;
     if (available_blocks < 0) {
-      DLOGE("Not enough Demura blocks (%u)", hw_resource_[0].demura_count);
+      DLOGE("Not enough Demura blocks (%d)", available_blocks + r->second);
       return kErrorResources;
     }
     ++r;
@@ -681,14 +683,18 @@ DisplayError CoreImpl::ReserveDemuraResources(
 
   // map(display id, map(core_id, count))
   MultiDpuDemuraMap fetch_resource_cnt;
-  comp_mgr_.GetDemuraFetchResourceCount(&fetch_resource_cnt);
+  if ((err = comp_mgr_.GetDemuraFetchResourceCount(&fetch_resource_cnt)) != kErrorNone) {
+    DLOGE("Failed to get Demura fetch resource count, error = %d", err);
+    return err;
+  }
 
   for (auto &req : required_demura_fetch_cnt) {
     uint8_t cnt = 0;
     auto it = fetch_resource_cnt.find(req.first);
     if (it != fetch_resource_cnt.end()) {
-      // ToDo(devanshi): modify required_demura_fetch_cnt to include count for every DPU
-      cnt = it->second[0];
+      for (const auto &core_count : it->second) {
+        cnt += core_count.second;
+      }
     }
     uint8_t req_cnt = req.second;
     if (req_cnt != cnt && cnt != 0) {
@@ -743,33 +749,34 @@ DisplayError CoreImpl::ReserveDemuraPipeResources() {
   }
 
   comp_mgr_.SetDemuraStatus(true);
-  // TODO(user): get demura fetch resouce count for multi-dpu
-  std::map<uint32_t, uint8_t> dpu_required_demura_fetch_cnt;  // display_id, count
-  if ((err = hw_info_intf_[0]->GetRequiredDemuraFetchResourceCount(
-           &dpu_required_demura_fetch_cnt)) != kErrorNone) {
-    DLOGE("Unable to get required ABC/demura pipes count");
-    return err;
-  }
-
-  // TODO(user): Workaround to append core_id to get display_id
-  // to be removed after making changes for Demura on multi-dpu
+  // Collect Demura requirements from every DPU and map each connector back to
+  // the full SDM display ID, including the DPU core bit.
   std::map<uint32_t, uint8_t> required_demura_fetch_cnt;
-  for (auto r = dpu_required_demura_fetch_cnt.begin(); r != dpu_required_demura_fetch_cnt.end();
-       r++) {
-    uint32_t disp_id = r->first;
-    for (auto display_info : hw_displays_info_) {
-      uint32_t base_core_id = DisplayId::GetBaseCoreId(display_info.first);
-      if (base_core_id != 0) {
-        continue;
-      }
-      if (DisplayId::GetConnId(display_info.first, base_core_id) == r->first) {
-        disp_id = display_info.first;
-        break;
-      }
+  for (auto hw_info = hw_info_intf_.Begin(); hw_info != hw_info_intf_.End(); hw_info++) {
+    std::map<uint32_t, uint8_t> dpu_required_demura_fetch_cnt;
+    if ((err = hw_info->second->GetRequiredDemuraFetchResourceCount(
+             &dpu_required_demura_fetch_cnt)) != kErrorNone) {
+      DLOGE("Unable to get required ABC/demura pipes count for DPU %u", hw_info->first);
+      return err;
     }
 
-    DLOGI("Demura connector %u maps to display %u count %u", r->first, disp_id, r->second);
-    required_demura_fetch_cnt.insert({disp_id, r->second});
+    for (const auto &requirement : dpu_required_demura_fetch_cnt) {
+      uint32_t disp_id = DisplayId(hw_info->first, requirement.first).GetDisplayId();
+      for (const auto &display_info : hw_displays_info_) {
+        uint32_t display_core_map = DisplayId::GetCoreIdMap(display_info.first);
+        if (!(display_core_map & (1U << hw_info->first))) {
+          continue;
+        }
+        if (DisplayId::GetConnId(display_info.first, hw_info->first) == requirement.first) {
+          disp_id = display_info.first;
+          break;
+        }
+      }
+
+      DLOGI("Demura connector DPU%u:%u maps to display %u count %u", hw_info->first,
+            requirement.first, disp_id, requirement.second);
+      required_demura_fetch_cnt[disp_id] += requirement.second;
+    }
   }
 
   if (!required_demura_fetch_cnt.size()) {
