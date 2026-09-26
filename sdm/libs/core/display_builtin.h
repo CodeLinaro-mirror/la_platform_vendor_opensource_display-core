@@ -95,11 +95,13 @@ class DisplayBuiltIn : public DisplayBase, HWEventHandler, DppsPropIntf {
   DisplayBuiltIn(DisplayEventHandler *event_handler,
                  sdm::MultiCoreInstance<uint32_t, HWInfoInterface *> hw_info_intf,
                  BufferAllocator *buffer_allocator, CompManager *comp_manager,
-                 std::shared_ptr<IPCIntf> ipc_intf);
+                 std::shared_ptr<IPCIntf> ipc_intf,
+                 std::shared_ptr<DemuraParserManagerContext> demura_parser_context);
   DisplayBuiltIn(DisplayId display_id, DisplayEventHandler *event_handler,
                  sdm::MultiCoreInstance<uint32_t, HWInfoInterface *> hw_info_intf,
                  BufferAllocator *buffer_allocator, CompManager *comp_manager,
-                 std::shared_ptr<IPCIntf> ipc_intf);
+                 std::shared_ptr<IPCIntf> ipc_intf,
+                 std::shared_ptr<DemuraParserManagerContext> demura_parser_context);
   virtual ~DisplayBuiltIn();
 
   DisplayError Init() override;
@@ -268,6 +270,8 @@ class DisplayBuiltIn : public DisplayBase, HWEventHandler, DppsPropIntf {
   CacVersion GetCacVerion();
   bool IsAnamorphicFoveationEnabled(LayerStack *layer_stack);
   DisplayError SendPanelIdToParserManager();
+  DisplayError RemovePanelIdFromParserManager();
+  DisplayError SetParserManagerPanelIds(const std::vector<uint64_t> &panel_ids);
   DisplayError ReloadDemuraCalibFiles(void *data);
   DisplayError SetDemuraDisplayEventsCtrl(void *data);
   DisplayError QueryDemuraTnInfo(void *data);
@@ -314,6 +318,7 @@ class DisplayBuiltIn : public DisplayBase, HWEventHandler, DppsPropIntf {
   int idle_time_ms_ = 0;
   struct timespec idle_timer_start_;
   std::shared_ptr<DemuraIntf> demura_ = nullptr;
+  bool demura_resources_reserved_ = false;
   bool demuratn_enabled_ = false;
   std::shared_ptr<DemuraTnCoreUvmIntf> demuratn_ = nullptr;
   uint64_t panel_id_;
@@ -351,6 +356,8 @@ class DisplayBuiltIn : public DisplayBase, HWEventHandler, DppsPropIntf {
   bool vrr_enabled_ = false;
   std::shared_ptr<TvmDispServiceManagerIntf> service_manager_intf_ = nullptr;
   std::shared_ptr<DemuraParserManagerIntf> pm_intf_ = nullptr;
+  std::shared_ptr<DemuraParserManagerContext> demura_parser_context_ = nullptr;
+  bool parser_panel_registered_ = false;
   bool demura_allowed_ = false;
   bool demuratn_allowed_ = false;
   int demura_prop_ = 0;

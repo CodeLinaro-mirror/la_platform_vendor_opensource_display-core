@@ -101,18 +101,15 @@ using std::to_string;
 
 namespace sdm {
 
-static uint64_t GetPanelIdOverride(const char *low_prop, const char *high_prop) {
+static uint64_t GetPanelIdOverride(const char *low_property, const char *high_property) {
   int panel_id_word = 0;
   uint64_t panel_id = 0;
 
-  Debug::Get()->GetProperty(low_prop, &panel_id_word);
+  Debug::Get()->GetProperty(low_property, &panel_id_word);
   panel_id = static_cast<uint32_t>(panel_id_word);
-
   panel_id_word = 0;
-  Debug::Get()->GetProperty(high_prop, &panel_id_word);
-  panel_id |= (static_cast<uint64_t>(static_cast<uint32_t>(panel_id_word)) << 32);
-
-  return panel_id;
+  Debug::Get()->GetProperty(high_property, &panel_id_word);
+  return panel_id | (static_cast<uint64_t>(static_cast<uint32_t>(panel_id_word)) << 32);
 }
 
 static HWQseedStepVersion GetQseedStepVersion(sde_drm::QSEEDStepVersion drm_version) {
@@ -1078,6 +1075,9 @@ DisplayError HWInfoDRM::GetDisplaysStatus(HWDisplaysInfo *hw_displays_info) {
     hw_info.is_wb_ubwc_supported = iter.second.is_wb_ubwc_supported;
     hw_info.is_reserved = iter.second.is_reserved;
     hw_info.max_linewidth = iter.second.max_linewidth;
+    hw_info.panel_id = iter.second.panel_id;
+    hw_info.connector_id = iter.first;
+    hw_info.panel_name = iter.second.panel_name;
 
     if (iter.second.type == DRM_MODE_CONNECTOR_VIRTUAL) {
       if (!max_cwb_) {
@@ -1200,10 +1200,10 @@ DisplayError HWInfoDRM::GetRequiredDemuraFetchResourceCount(
     required_demura_fetch_cnt->clear();
     drm_mgr_intf_->GetRequiredDemuraFetchResourceCount(required_demura_fetch_cnt);
 
-    // Filter out displays that don't have panel_id
-    uint64_t primary_panel_override =
+    // Filter out displays that don't have a hardware or role-based panel ID.
+    const uint64_t primary_panel_override =
         GetPanelIdOverride(DEMURA_PRIMARY_PANEL_OVERRIDE_LOW, DEMURA_PRIMARY_PANEL_OVERRIDE_HIGH);
-    uint64_t secondary_panel_override =
+    const uint64_t secondary_panel_override =
         GetPanelIdOverride(DEMURA_SECONDARY_PANEL_OVERRIDE_LOW, DEMURA_SECONDARY_PANEL_OVERRIDE_HIGH);
     for (auto it = required_demura_fetch_cnt->begin(); it != required_demura_fetch_cnt->end();) {
       sde_drm::DRMConnectorInfo info;

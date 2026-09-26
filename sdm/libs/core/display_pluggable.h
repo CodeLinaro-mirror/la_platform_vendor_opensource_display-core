@@ -51,11 +51,13 @@ class DisplayPluggable : public DisplayBase, HWEventHandler, DppsPropIntf {
   DisplayPluggable(DisplayEventHandler *event_handler,
                    sdm::MultiCoreInstance<uint32_t, HWInfoInterface *> hw_info_intf,
                    BufferAllocator *buffer_allocator, CompManager *comp_manager,
-                   std::shared_ptr<IPCIntf> ipc_intf);
+                   std::shared_ptr<IPCIntf> ipc_intf,
+                   std::shared_ptr<DemuraParserManagerContext> demura_parser_context);
   DisplayPluggable(DisplayId display_id, DisplayEventHandler *event_handler,
                    sdm::MultiCoreInstance<uint32_t, HWInfoInterface *> hw_info_intf,
                    BufferAllocator *buffer_allocator, CompManager *comp_manager,
-                   std::shared_ptr<IPCIntf> ipc_intf);
+                   std::shared_ptr<IPCIntf> ipc_intf,
+                   std::shared_ptr<DemuraParserManagerContext> demura_parser_context);
   DisplayError Init() override;
   DisplayError Deinit() override;
   DisplayError Prepare(LayerStack *layer_stack) override;
@@ -152,8 +154,11 @@ class DisplayPluggable : public DisplayBase, HWEventHandler, DppsPropIntf {
   void HandleQsyncPostCommit();
   void SetDeferredFpsConfig();
   DisplayError SendPanelIdToParserManager();
+  DisplayError RemovePanelIdFromParserManager();
+  DisplayError SetParserManagerPanelIds(const std::vector<uint64_t> &panel_ids);
   DisplayError SetupDemura();
   DisplayError SetupDemuraT0();
+  void CleanupDemuraSetup();
   int SetDemuraIntfStatus(bool enable, int current_idx = kDemuraDefaultIdx);
   DisplayError SetDisplayStateForDemuraTn(DisplayState state);
   DisplayError SetupCorrectionLayer();
@@ -205,6 +210,9 @@ class DisplayPluggable : public DisplayBase, HWEventHandler, DppsPropIntf {
   bool demura_dynamic_enabled_ = true;
   int demura_current_idx_ = -1;
   std::shared_ptr<DemuraParserManagerIntf> pm_intf_ = nullptr;
+  std::shared_ptr<DemuraParserManagerContext> demura_parser_context_ = nullptr;
+  bool parser_panel_registered_ = false;
+  bool demura_resources_reserved_ = false;
   bool demura_allowed_ = false;
   std::shared_ptr<IPCIntf> ipc_intf_ = nullptr;
   float cached_brightness_ = 0.0f;

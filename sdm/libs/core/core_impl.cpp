@@ -37,6 +37,7 @@
 #include <utils/locker.h>
 #include <utils/utils.h>
 #include <sys/mman.h>
+#include <algorithm>
 #include <private/hw_info_interface.h>
 #include <map>
 #include <vector>
@@ -70,6 +71,7 @@ CoreImpl::CoreImpl(BufferAllocator *buffer_allocator,
                    std::bitset<8> core_ids)
   : buffer_allocator_(buffer_allocator), socket_handler_(socket_handler), ipc_intf_(ipc_intf),
     core_ids_(core_ids) {
+  demura_parser_context_ = std::make_shared<DemuraParserManagerContext>();
 }
 
 DisplayError CoreImpl::Init() {
@@ -179,15 +181,23 @@ CleanupOnError:
 
 void CoreImpl::ReleaseDemuraResources() {
   GenericPayload dummy;
-  if (pm_intf_) {
-    int ret = pm_intf_->SetParameter(kDemuraParserManagerParamReleaseParsers, dummy);
+  // A display can create the shared manager when no panel was eligible during
+  // the initial resource scan. Look through the context as well as the Core
+  // member so that manager-owned parsers are released in both cases.
+  std::shared_ptr<DemuraParserManagerIntf> parser_manager = pm_intf_;
+  if (!parser_manager && demura_parser_context_) {
+    parser_manager = demura_parser_context_->GetParserManager();
+  }
+  if (parser_manager) {
+    int ret = parser_manager->SetParameter(kDemuraParserManagerParamReleaseParsers, dummy);
     if (ret < 0) {
-        DLOGW("Failed to release demura parsers");
+      DLOGW("Failed to release demura parsers");
     }
   }
 
   for (auto &it : demura_display_ids_)
     comp_mgr_.FreeDemuraFetchResources(it);
+  demura_display_ids_.clear();
 }
 
 DisplayError CoreImpl::RequestVirtualDisplayId(int32_t *vdisp_id) {
@@ -202,8 +212,14 @@ DisplayError CoreImpl::Deinit() {
   }
 
   ReleaseDemuraResources();
-  if (pm_intf_)
-    pm_intf_->Deinit();
+  std::shared_ptr<DemuraParserManagerIntf> parser_manager = pm_intf_;
+  if (!parser_manager && demura_parser_context_)
+    parser_manager = demura_parser_context_->GetParserManager();
+  if (parser_manager)
+    parser_manager->Deinit();
+  pm_intf_.reset();
+  if (demura_parser_context_)
+    demura_parser_context_->Reset();
   // Clear color manager, stc lib
   ColorManagerProxy::Deinit();
 
@@ -250,11 +266,11 @@ DisplayError CoreImpl::CreateDisplay(SDMDisplayType type, DisplayEventHandler *e
   switch (type) {
     case kBuiltIn:
       display_base = new DisplayBuiltIn(event_handler, hw_info_intf_, buffer_allocator_,
-                                        &comp_mgr_, ipc_intf_);
+                                        &comp_mgr_, ipc_intf_, demura_parser_context_);
       break;
     case kPluggable:
       display_base = new DisplayPluggable(event_handler, hw_info_intf_, buffer_allocator_,
-                                          &comp_mgr_, ipc_intf_);
+                                          &comp_mgr_, ipc_intf_, demura_parser_context_);
       break;
     case kVirtual:
       display_base = new DisplayVirtual(event_handler, hw_info_intf_, buffer_allocator_,
@@ -325,11 +341,13 @@ DisplayError CoreImpl::CreateDisplay(int32_t display_id, DisplayEventHandler *ev
   switch (display_type) {
     case kBuiltIn:
       display_base = new DisplayBuiltIn(disp_id, event_handler, hw_info_intf,
-                                        buffer_allocator_, &comp_mgr_, ipc_intf_);
+                                        buffer_allocator_, &comp_mgr_, ipc_intf_,
+                                        demura_parser_context_);
       break;
     case kPluggable:
       display_base = new DisplayPluggable(disp_id, event_handler, hw_info_intf,
-                                          buffer_allocator_, &comp_mgr_, ipc_intf_);
+                                          buffer_allocator_, &comp_mgr_, ipc_intf_,
+                                          demura_parser_context_);
       break;
     case kVirtual:
       display_base = new DisplayVirtual(disp_id, event_handler, hw_info_intf,
@@ -451,30 +469,83 @@ DisplayError CoreImpl::GetDisplaysStatus(HWDisplaysInfo *hw_displays_info) {
     hw_displays_info->insert(display_infos.begin(), display_infos.end());
   }
 
-  // To-Do: Make more generic to handle multiple DPU, multiple display scenarios
-  std::map<uint32_t , HWDisplayInfo> disp_id_to_dispinfo_map;
-  uint32_t cached_disp_id_in_other_core = UINT32_MAX;
+  // A display may be reported once by every DPU that drives it. Pair only entries with a stable
+  // identity; matching by display type alone merges independent non-primary displays.
+  std::map<uint32_t, HWDisplayInfo> disp_id_to_dispinfo_map;
+  auto same_physical_display = [](const HWDisplayInfo &first, const HWDisplayInfo &second) {
+    // Connector IDs are local to a DRM instance and may collide across DPU cards. A panel name
+    // is the preferred physical identity. If one side has a name, require both sides to expose
+    // the same name instead of falling back to a local connector ID.
+    if (!first.panel_name.empty() || !second.panel_name.empty()) {
+      if (first.panel_name.empty() || second.panel_name.empty() ||
+          first.panel_name != second.panel_name) {
+        return false;
+      }
+    } else if (!first.panel_id || !second.panel_id || first.panel_id != second.panel_id) {
+      // Without panel names, a non-zero matching panel ID is the only safe fallback. A missing
+      // identity must remain unmerged so independent displays cannot collapse into one.
+      return false;
+    }
+
+    // Do not merge contradictory identities even when the panel names happen to match.
+    if (first.panel_id && second.panel_id && first.panel_id != second.panel_id) {
+      return false;
+    }
+    return true;
+  };
+
   for (auto disp_id_to_disp_info_pair : *hw_displays_info) {
     uint32_t disp_id = disp_id_to_disp_info_pair.first;
     HWDisplayInfo disp_info = disp_id_to_disp_info_pair.second;
-    SDMDisplayType disp_type = disp_id_to_disp_info_pair.second.display_type;
-    bool has_disp_in_other_core = disp_id_to_disp_info_pair.second.has_disp_in_other_core;
 
-    // merge two displays if same type and on two DPU
-    if (has_disp_in_other_core) {
-      if (cached_disp_id_in_other_core == UINT32_MAX) {
-        cached_disp_id_in_other_core = disp_id;
-      } else if (disp_type == disp_id_to_dispinfo_map[cached_disp_id_in_other_core].display_type) {
-        uint32_t merged_disp_id = disp_id | cached_disp_id_in_other_core;
-        HWDisplayInfo merged_disp_info = disp_id_to_dispinfo_map[cached_disp_id_in_other_core];
+    if (disp_info.has_disp_in_other_core) {
+      auto matches = [&](const auto &entry) {
+        uint32_t candidate_id = entry.first;
+        const HWDisplayInfo &candidate = entry.second;
+        if (!candidate.has_disp_in_other_core ||
+            candidate.display_type != disp_info.display_type) {
+          return false;
+        }
+        uint32_t current_core_map = DisplayId::GetCoreIdMap(disp_id);
+        uint32_t candidate_core_map = DisplayId::GetCoreIdMap(candidate_id);
+        if (current_core_map & candidate_core_map) {
+          return false;
+        }
+        return same_physical_display(disp_info, candidate);
+      };
+
+      auto identity_match = disp_id_to_dispinfo_map.end();
+      size_t identity_match_count = 0;
+      for (auto it = disp_id_to_dispinfo_map.begin(); it != disp_id_to_dispinfo_map.end(); ++it) {
+        if (matches(*it)) {
+          identity_match = it;
+          ++identity_match_count;
+        }
+      }
+      // A stable identity must produce exactly one partner. Never fall back to connector ID:
+      // connector 33 on two DRM cards can represent two different physical DP ports.
+      auto match = identity_match_count == 1 ? identity_match : disp_id_to_dispinfo_map.end();
+      if (match != disp_id_to_dispinfo_map.end()) {
+        uint32_t merged_disp_id = disp_id | match->first;
+        HWDisplayInfo merged_disp_info = match->second;
         merged_disp_info.display_id = merged_disp_id;
+        merged_disp_info.is_connected = merged_disp_info.is_connected || disp_info.is_connected;
+        merged_disp_info.is_primary = merged_disp_info.is_primary || disp_info.is_primary;
+        merged_disp_info.has_disp_in_other_core = true;
+        if (!merged_disp_info.panel_id) {
+          merged_disp_info.panel_id = disp_info.panel_id;
+        }
+        if (merged_disp_info.panel_name.empty()) {
+          merged_disp_info.panel_name = disp_info.panel_name;
+        }
 
-        // replace individual display with merged display
-        disp_id_to_dispinfo_map.erase(cached_disp_id_in_other_core);
+        disp_id_to_dispinfo_map.erase(match);
         disp_id_to_dispinfo_map[merged_disp_id] = merged_disp_info;
-        cached_disp_id_in_other_core = merged_disp_id;
         continue;
       }
+
+      // If no stable identity is available, keep the entries separate. Multiple same-type
+      // non-primary displays must not be collapsed just because their local connector IDs match.
     }
 
     disp_id_to_dispinfo_map[disp_id] = disp_info;
@@ -483,29 +554,22 @@ DisplayError CoreImpl::GetDisplaysStatus(HWDisplaysInfo *hw_displays_info) {
   hw_displays_info->clear();
   hw_displays_info->insert(disp_id_to_dispinfo_map.begin(), disp_id_to_dispinfo_map.end());
 
-  /*
-   * Preserve original key ordering for internal lookups (e.g. hw_displays_info_.find() in
-   * CreateDisplay uses the real encoded display_id as key).
-   */
+  // Preserve the real encoded display ID as the map key. The key is used by
+  // CreateDisplay(), resource reservation, and hotplug lookup paths.
   hw_displays_info_ = *hw_displays_info;
 
-  /*
-   * Ensure the primary display (is_primary=true) is the first entry in the output map so that
-   * callers relying on iteration order (e.g. DMS) always see the primary display first.
-   * The map key is swapped for ordering only; info.display_id in each struct retains the real
-   * hardware-encoded display_id that must be used for all display creation/identification.
-   */
-  auto primary_it = std::find_if(hw_displays_info->begin(), hw_displays_info->end(),
-                                  [](const auto &p) { return p.second.is_primary; });
+  // Keep the legacy external enumeration contract: callers that iterate the
+  // returned map see the primary display first. Do this only on the output
+  // copy; hw_displays_info_ above retains the real display-ID keys used by all
+  // internal lookups. Swapping values also leaves every non-primary display
+  // present, regardless of how many connectors are reported.
+  auto primary_it = std::find_if(
+      hw_displays_info->begin(), hw_displays_info->end(),
+      [](const auto &entry) { return entry.second.is_primary; });
   if (primary_it != hw_displays_info->end() && primary_it != hw_displays_info->begin()) {
-    int32_t first_key = hw_displays_info->begin()->first;
-    int32_t primary_key = primary_it->first;
-    HWDisplayInfo primary_info = primary_it->second;
-    HWDisplayInfo first_info = hw_displays_info->begin()->second;
-    hw_displays_info->erase(primary_key);
-    hw_displays_info->erase(first_key);
-    (*hw_displays_info)[first_key] = primary_info;   // primary display at lowest key (sorts first)
-    (*hw_displays_info)[primary_key] = first_info;   // displaced display at original primary key
+    const uint32_t first_key = hw_displays_info->begin()->first;
+    const uint32_t primary_key = primary_it->first;
+    std::swap((*hw_displays_info)[first_key], (*hw_displays_info)[primary_key]);
   }
 
   return kErrorNone;
@@ -543,53 +607,6 @@ void CoreImpl::InitializeSDMUtils() {
 
   sdm_utils_factory_intf_ = get_sdm_utils_f_ptr();
   sdm_utils_factory_intf_->CreateSDMPropUtils(hw_resource_);
-}
-
-void CoreImpl::OverRideDemuraPanelIds(std::vector<uint64_t> *panel_ids) {
-  uint64_t panel_id_prim = 0, panel_id_sec = 0;
-  int panel_id_w = 0;
-  uint32_t count;
-
-  if (!panel_ids)
-    return;
-
-  panel_id_w = 0;
-  // primary panel id
-  Debug::Get()->GetProperty(DEMURA_PRIMARY_PANEL_OVERRIDE_LOW, &panel_id_w);
-  panel_id_prim = static_cast<uint32_t>(panel_id_w);
-  Debug::Get()->GetProperty(DEMURA_PRIMARY_PANEL_OVERRIDE_HIGH, &panel_id_w);
-  panel_id_prim |=  ((static_cast<uint64_t>(panel_id_w)) << 32);
-
-  panel_id_w = 0;
-  // secondary panel id
-  Debug::Get()->GetProperty(DEMURA_SECONDARY_PANEL_OVERRIDE_LOW, &panel_id_w);
-  panel_id_sec = static_cast<uint32_t>(panel_id_w);
-  Debug::Get()->GetProperty(DEMURA_SECONDARY_PANEL_OVERRIDE_HIGH, &panel_id_w);
-  panel_id_sec |=  ((static_cast<uint64_t>(panel_id_w)) << 32);
-
-  count = panel_ids->size();
-
-  if (count >= 2 && (!panel_id_prim || !panel_id_sec)) {
-    DLOGI("skip panel override count 2 panel_id_prim %" PRIu64 "panel_id_sec %" PRIu64 "\n",
-      panel_id_prim, panel_id_sec);
-    return;
-  }
-
-  if (count == 1 && !panel_id_prim && !panel_id_sec) {
-    DLOGI("skip panel override count 1 panel_id_prim %" PRIu64 " panel_id_sec %" PRIu64 "\n",
-      panel_id_prim, panel_id_sec);
-    return;
-  }
-
-  panel_ids->clear();
-  if (panel_id_prim) {
-    DLOGI("override primary panel id %" PRIu64 "\n", panel_id_prim);
-    panel_ids->push_back(panel_id_prim);
-  }
-  if (panel_id_sec) {
-    DLOGI("override secondary panel id %" PRIu64 "\n", panel_id_sec);
-    panel_ids->push_back(panel_id_sec);
-  }
 }
 
 DisplayError CoreImpl::ReserveABCResources(std::map<uint32_t, uint8_t> required_demura_fetch_cnt) {
@@ -653,16 +670,26 @@ DisplayError CoreImpl::ReserveDemuraResources(
   DisplayError err = kErrorNone;
   int primary_off = 0;
   int secondary_off = 0;
-  int available_blocks = 0;
+  std::vector<uint32_t> newly_reserved_display_ids;
 
-  for (const auto &hw_resource : hw_resource_) {
-    available_blocks += hw_resource.demura_count;
-  }
+  auto rollback_reservations = [this, &newly_reserved_display_ids]() {
+    for (uint32_t display_id : newly_reserved_display_ids) {
+      comp_mgr_.FreeDemuraFetchResources(display_id);
+    }
+    newly_reserved_display_ids.clear();
+  };
+
   Debug::Get()->GetProperty(DISABLE_DEMURA_PRIMARY, &primary_off);
   Debug::Get()->GetProperty(DISABLE_DEMURA_SECONDARY, &secondary_off);
 
   for (auto r = required_demura_fetch_cnt.begin(); r != required_demura_fetch_cnt.end();) {
-    HWDisplayInfo &info = hw_displays_info_[r->first];
+    auto display_info = hw_displays_info_.find(r->first);
+    if (display_info == hw_displays_info_.end()) {
+      DLOGW("Skipping Demura request for undiscovered display %u", r->first);
+      r = required_demura_fetch_cnt.erase(r);
+      continue;
+    }
+    const HWDisplayInfo &info = display_info->second;
     DLOGI("[%d] is_primary = %d, p_off = %d, s_off = %d", r->first, info.is_primary, primary_off,
           secondary_off);
     if (info.is_primary && primary_off) {
@@ -673,13 +700,25 @@ DisplayError CoreImpl::ReserveDemuraResources(
       continue;
     }
 
-    available_blocks -= r->second;
-    if (available_blocks < 0) {
-      DLOGE("Not enough Demura blocks (%d)", available_blocks + r->second);
-      return kErrorResources;
-    }
     ++r;
   }
+
+  // Reserve primary first, then grant each non-primary independently. A platform may expose
+  // more DP connectors than Demura-capable fetch pipes; in that case the extra non-primary
+  // displays must keep rendering normally instead of making the primary display lose Demura.
+  std::vector<std::pair<uint32_t, uint8_t>> ordered_requests;
+  ordered_requests.reserve(required_demura_fetch_cnt.size());
+  for (const auto &request : required_demura_fetch_cnt) {
+    ordered_requests.push_back(request);
+  }
+  std::stable_sort(ordered_requests.begin(), ordered_requests.end(), [this](const auto &lhs,
+                                                                            const auto &rhs) {
+    auto lhs_info = hw_displays_info_.find(lhs.first);
+    auto rhs_info = hw_displays_info_.find(rhs.first);
+    const bool lhs_primary = lhs_info != hw_displays_info_.end() && lhs_info->second.is_primary;
+    const bool rhs_primary = rhs_info != hw_displays_info_.end() && rhs_info->second.is_primary;
+    return lhs_primary && !rhs_primary;
+  });
 
   // map(display id, map(core_id, count))
   MultiDpuDemuraMap fetch_resource_cnt;
@@ -688,18 +727,67 @@ DisplayError CoreImpl::ReserveDemuraResources(
     return err;
   }
 
-  for (auto &req : required_demura_fetch_cnt) {
-    uint8_t cnt = 0;
-    auto it = fetch_resource_cnt.find(req.first);
-    if (it != fetch_resource_cnt.end()) {
-      for (const auto &core_count : it->second) {
-        cnt += core_count.second;
+  auto get_splash_resource_count = [&fetch_resource_cnt](uint32_t display_id) {
+    auto direct = fetch_resource_cnt.find(display_id);
+    if (direct != fetch_resource_cnt.end()) {
+      uint8_t count = 0;
+      for (const auto &core_count : direct->second) {
+        count += core_count.second;
+      }
+      return count;
+    }
+
+    // Splash metadata is recorded before SDM merges the per-DPU display IDs.
+    // Match each single-DPU entry back to a merged display by core and connector
+    // identity instead of treating the merged ID as a new resource owner.
+    const uint32_t display_core_map = DisplayId::GetCoreIdMap(display_id);
+    uint8_t count = 0;
+    for (const auto &entry : fetch_resource_cnt) {
+      const uint32_t entry_core_map = DisplayId::GetCoreIdMap(entry.first);
+      if (!entry_core_map || (entry_core_map & ~display_core_map)) {
+        continue;
+      }
+
+      bool same_display = true;
+      for (uint32_t core_id = 0; core_id < 32; ++core_id) {
+        if (!(entry_core_map & (1U << core_id))) {
+          continue;
+        }
+        if (DisplayId::GetConnId(entry.first, core_id) !=
+            DisplayId::GetConnId(display_id, core_id)) {
+          same_display = false;
+          break;
+        }
+      }
+      if (!same_display) {
+        continue;
+      }
+
+      for (const auto &core_count : entry.second) {
+        count += core_count.second;
       }
     }
+    return count;
+  };
+
+  for (const auto &req : ordered_requests) {
+    uint8_t cnt = get_splash_resource_count(req.first);
     uint8_t req_cnt = req.second;
+    auto display_info = hw_displays_info_.find(req.first);
+    const bool is_primary = display_info != hw_displays_info_.end() && display_info->second.is_primary;
     if (req_cnt != cnt && cnt != 0) {
       DLOGE("Cont Splash only allocated %u pipes for Demura, but %u is needed", cnt, req_cnt);
-      return kErrorDriverData;
+      if (is_primary) {
+        rollback_reservations();
+        return kErrorDriverData;
+      }
+      // Do not let a partially matching continuous-splash allocation reach
+      // DisplayPluggable/DisplayBuiltIn as if it were a valid reservation.
+      // The display will then follow the normal non-Demura path.
+      comp_mgr_.FreeDemuraFetchResources(req.first);
+      DLOGW("Skipping Demura for non-primary display %u because the splash reservation is "
+            "incompatible", req.first);
+      continue;
     }
     if (req_cnt != 0 && cnt == 0) {
       DLOGI("[%u] Needs Demura resources %u", req.first, req_cnt);
@@ -709,24 +797,46 @@ DisplayError CoreImpl::ReserveDemuraResources(
       // For rest of the topology return error as they are not supported for demura.
       int8_t preferred_rect = -1;
       if (req_cnt == 1) {
-        HWDisplayInfo &info = hw_displays_info_[req.first];
-        preferred_rect = info.is_primary ? 0 : 1;
+        preferred_rect = is_primary ? 0 : 1;
         DLOGI("[%u] is single LM. Requesting Demura rect %d", req.first, preferred_rect);
       } else if (req_cnt == 2) {
         preferred_rect = -1;
       } else {
         DLOGE("Invalid demura Requirement count = %d", req_cnt);
-        return kErrorResources;
+        if (is_primary) {
+          rollback_reservations();
+          return kErrorResources;
+        }
+        DLOGW("Skipping Demura for non-primary display %u with unsupported requirement %u",
+              req.first, req_cnt);
+        continue;
       }
 
-      if ((err = comp_mgr_.ReserveDemuraFetchResources(req.first, preferred_rect)) !=
-          kErrorNone) {
-        DLOGE("Failed to reserve resources error = %d", err);
-        return err;
+      err = comp_mgr_.ReserveDemuraFetchResources(req.first, preferred_rect);
+      if (err != kErrorNone && !is_primary && req_cnt == 1 && preferred_rect == 1) {
+        // Rect 1 is the legacy preference for a non-primary display. With more
+        // than one non-primary connector, a later display may legitimately
+        // need a real rect instead. Do not pass -1 here: that means a dual-LM
+        // pair to PipeAlloc, not "either rect" for a single-LM display.
+        DLOGW("Retrying non-primary Demura reservation for display %u on rect 0", req.first);
+        err = comp_mgr_.ReserveDemuraFetchResources(req.first, 0);
       }
-      demura_display_ids_.push_back(req.first);
+      if (err != kErrorNone) {
+        if (is_primary) {
+          DLOGE("Failed to reserve primary Demura resources error = %d", err);
+          rollback_reservations();
+          return err;
+        }
+        DLOGW("Skipping Demura for non-primary display %u because resources are unavailable, "
+              "error = %d", req.first, err);
+        continue;
+      }
+      newly_reserved_display_ids.push_back(req.first);
     }
   }
+
+  demura_display_ids_.insert(demura_display_ids_.end(), newly_reserved_display_ids.begin(),
+                             newly_reserved_display_ids.end());
   return err;
 }
 
@@ -773,6 +883,12 @@ DisplayError CoreImpl::ReserveDemuraPipeResources() {
         }
       }
 
+      if (hw_displays_info_.find(disp_id) == hw_displays_info_.end()) {
+        DLOGW("Demura connector DPU%u:%u has no discovered display ID; skipping resource request",
+              hw_info->first, requirement.first);
+        continue;
+      }
+
       DLOGI("Demura connector DPU%u:%u maps to display %u count %u", hw_info->first,
             requirement.first, disp_id, requirement.second);
       required_demura_fetch_cnt[disp_id] += requirement.second;
@@ -800,20 +916,34 @@ DisplayError CoreImpl::ReserveDemuraPipeResources() {
     if (!extension_lib_.Sym(GET_PANEL_FEATURE_FACTORY,
                             reinterpret_cast<void **>(&get_factory_f_ptr))) {
       DLOGE("Unable to load symbols, error = %s", extension_lib_.Error());
+      ReleaseDemuraResources();
+      comp_mgr_.SetDemuraStatus(false);
       return kErrorUndefined;
     }
 
     panel_feature_factory_intf_ = get_factory_f_ptr();
+    if (!panel_feature_factory_intf_) {
+      DLOGE("Failed to create Panel Feature Factory intf");
+      ReleaseDemuraResources();
+      comp_mgr_.SetDemuraStatus(false);
+      return kErrorResources;
+    }
     pm_intf_ = panel_feature_factory_intf_->CreateDemuraParserManager(ipc_intf_, buffer_allocator_);
     if (!pm_intf_) {
       DLOGE("Failed to get Parser Manager intf");
+      ReleaseDemuraResources();
+      comp_mgr_.SetDemuraStatus(false);
       return kErrorResources;
     }
 
     if (pm_intf_->Init() != 0) {
       DLOGE("Failed to init Parser Manager intf");
+      pm_intf_.reset();
+      ReleaseDemuraResources();
+      comp_mgr_.SetDemuraStatus(false);
       return kErrorResources;
     }
+    demura_parser_context_->SetParserManager(pm_intf_);
   }
 
   reserve_done_ = true;

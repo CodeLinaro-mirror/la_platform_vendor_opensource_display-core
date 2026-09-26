@@ -56,6 +56,8 @@
 
 namespace sdm {
 
+struct DemuraParserManagerContext;
+
 typedef PanelFeatureFactoryIntf* (*GetPanelFeatureFactory)();
 typedef UtilsFactoryIntf* (*GetUtilsFactory)();
 
@@ -119,7 +121,6 @@ class CoreImpl : public CoreInterface {
  protected:
   void InitializeSDMUtils();
   void ReleaseDemuraResources();
-  void OverRideDemuraPanelIds(std::vector<uint64_t> *panel_ids);
   DisplayError CreateNullDisplayLocked(DisplayInterface **intf);
   DisplayError HandleNullDisplay();
   DisplayError ReserveDemuraResources(std::map<uint32_t, uint8_t> required_demura_fetch_cnt);
@@ -140,8 +141,8 @@ class CoreImpl : public CoreInterface {
   HWDisplaysInfo hw_displays_info_ = {};
   std::shared_ptr<IPCIntf> ipc_intf_ = nullptr;
   CoreIPCVmCallbackImpl* vm_cb_intf_ = nullptr;
-  std::vector<uint64_t> *panel_ids_;
   std::shared_ptr<DemuraParserManagerIntf> pm_intf_ = nullptr;
+  std::shared_ptr<DemuraParserManagerContext> demura_parser_context_ = nullptr;
   bool reserve_done_ = false;
   char *raw_mapped_buffer_ = nullptr;
   std::vector<uint32_t> demura_display_ids_;
@@ -152,4 +153,3 @@ class CoreImpl : public CoreInterface {
 }  // namespace sdm
 
 #endif  // __CORE_IMPL_H__
-

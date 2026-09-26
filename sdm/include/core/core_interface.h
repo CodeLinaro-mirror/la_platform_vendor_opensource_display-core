@@ -49,6 +49,7 @@
 #include <map>
 #include <vector>
 #include <memory>
+#include <string>
 
 #include "display_interface.h"
 #include "sdm_types.h"
@@ -123,6 +124,9 @@ struct HWDisplayInfo {
   uint32_t max_cwb = 0;                        //!< Maximum CWB instances supported concurrently,
                                                //!< and it is valid only for virtual display.
   bool has_disp_in_other_core = false;         //!< check if display is also present in other core
+  uint64_t panel_id = 0;                       //!< Stable panel/calibration identity when available.
+  uint32_t connector_id = 0;                  //!< Local DRM connector ID; not a cross-DPU identity.
+  std::string panel_name;                      //!< Stable connector/panel name used for pairing.
 };
 
 /*! @brief Information on all displays as a map with display_id as key.
@@ -344,4 +348,3 @@ class CoreInterface {
 }  // namespace sdm
 
 #endif  // __CORE_INTERFACE_H__
-

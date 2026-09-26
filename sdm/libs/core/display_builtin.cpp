@@ -61,18 +61,22 @@ namespace sdm {
 DisplayBuiltIn::DisplayBuiltIn(DisplayEventHandler *event_handler,
                                sdm::MultiCoreInstance<uint32_t, HWInfoInterface *> hw_info_intf,
                                BufferAllocator *buffer_allocator, CompManager *comp_manager,
-                               std::shared_ptr<IPCIntf> ipc_intf)
+                               std::shared_ptr<IPCIntf> ipc_intf,
+                               std::shared_ptr<DemuraParserManagerContext> demura_parser_context)
     : DisplayBase(kBuiltIn, event_handler, kDeviceBuiltIn, buffer_allocator, comp_manager,
                   hw_info_intf),
-      ipc_intf_(ipc_intf) {}
+      ipc_intf_(ipc_intf),
+      demura_parser_context_(demura_parser_context) {}
 
 DisplayBuiltIn::DisplayBuiltIn(DisplayId display_id, DisplayEventHandler *event_handler,
                                sdm::MultiCoreInstance<uint32_t, HWInfoInterface *> hw_info_intf,
                                BufferAllocator *buffer_allocator, CompManager *comp_manager,
-                               std::shared_ptr<IPCIntf> ipc_intf)
+                               std::shared_ptr<IPCIntf> ipc_intf,
+                               std::shared_ptr<DemuraParserManagerContext> demura_parser_context)
     : DisplayBase(display_id, kBuiltIn, event_handler, kDeviceBuiltIn, buffer_allocator,
                   comp_manager, hw_info_intf),
-      ipc_intf_(ipc_intf) {}
+      ipc_intf_(ipc_intf),
+      demura_parser_context_(demura_parser_context) {}
 
 DisplayBuiltIn::~DisplayBuiltIn() {
 }
@@ -349,14 +353,23 @@ DisplayError DisplayBuiltIn::Init() {
 
     Debug::Get()->GetProperty(ENABLE_DEMURA, &demura_prop_);
     if (demura_prop_) {  // Create parser manager for demura
-      pm_intf_ = pf_factory_->CreateDemuraParserManager(ipc_intf_, buffer_allocator_);
+      bool parser_manager_created = false;
+      if (demura_parser_context_) {
+        pm_intf_ = demura_parser_context_->GetParserManager();
+      }
+      if (!pm_intf_) {
+        pm_intf_ = pf_factory_->CreateDemuraParserManager(ipc_intf_, buffer_allocator_);
+        parser_manager_created = true;
+      }
       if (!pm_intf_) {
         DLOGE("Failed to create Parser Manager intf");
-      } else if (pm_intf_->Init() != 0) {
+      } else if (parser_manager_created && pm_intf_->Init() != 0) {
         DLOGE("Failed to init Parser Manager intf");
         pm_intf_->Deinit();
         pm_intf_ = nullptr;
       }
+      if (pm_intf_ && demura_parser_context_)
+        demura_parser_context_->SetParserManager(pm_intf_);
     }
 
 #ifndef TRUSTED_VM
@@ -458,6 +471,8 @@ DisplayError DisplayBuiltIn::Deinit() {
     }
     demura_dynamic_enabled_ = true;
 
+    RemovePanelIdFromParserManager();
+
     DeinitCWBBuffer();
 
     for (auto &res_info : hw_resource_info_)
@@ -470,15 +485,10 @@ DisplayError DisplayBuiltIn::Deinit() {
     }
 
     if (demura_prop_) {
-      if (pm_intf_ && pm_intf_.use_count() == 1) {
-        GenericPayload dummy;
-        int ret = pm_intf_->SetParameter(kDemuraParserManagerParamReleaseParsers, dummy);
-        if (ret < 0) {
-          DLOGW("Failed to release demura parsers");
-        }
-        pm_intf_->Deinit();
+      if (demura_resources_reserved_) {
+        comp_manager_->FreeDemuraFetchResources(display_id_);
+        demura_resources_reserved_ = false;
       }
-      comp_manager_->FreeDemuraFetchResources(display_id_);
     }
   }
 
@@ -795,15 +805,40 @@ DisplayError DisplayBuiltIn::SetupDemura() {
   dpu_core_mux_->GetPanelBrightnessBasePath(&brightness_base);
   input_cfg.brightness_path = brightness_base+"brightness";
 
-  std::vector<FetchResourceList> frlv;
-  frlv.resize(core_count_);
-  comp_manager_->GetDemuraFetchResources(display_comp_ctx_, &frlv);
-  // ToDo(devanshi) : handle for all DPU instead of DPU 0
-  auto frl = frlv[0];
-  for (auto &fr : frl) {
-    int i = std::get<1>(fr);  // fetch resource index
-    input_cfg.resources.set(i);
+  std::bitset<32> core_id_map = std::bitset<32>(core_id_);
+  size_t resource_list_count = 0;
+  for (size_t core_id = 0; core_id < core_id_map.size(); core_id++) {
+    if (core_id_map[core_id]) {
+      resource_list_count = core_id + 1;
+    }
   }
+
+  std::vector<FetchResourceList> frlv;
+  frlv.resize(resource_list_count);
+  DisplayError error = comp_manager_->GetDemuraFetchResources(display_comp_ctx_, &frlv);
+  if (error != kErrorNone) {
+    DLOGE("Failed to get Demura fetch resources on display %d-%d, error %d", display_id_,
+          display_type_, error);
+    return error;
+  }
+  bool has_fetch_resource = false;
+  for (size_t core_id = 0; core_id < frlv.size(); core_id++) {
+    for (auto &fr : frlv[core_id]) {
+      int index = std::get<1>(fr);  // fetch resource index
+      if (index < 0 || static_cast<size_t>(index) >= input_cfg.resources.size()) {
+        DLOGE("Invalid Demura resource index %d for core %zu on display %d-%d", index, core_id,
+              display_id_, display_type_);
+        return kErrorResources;
+      }
+      input_cfg.resources.set(index);
+      has_fetch_resource = true;
+    }
+  }
+  if (!has_fetch_resource) {
+    DLOGE("No Demura fetch resource reserved for display %d-%d", display_id_, display_type_);
+    return kErrorResources;
+  }
+  demura_resources_reserved_ = true;
 
 #ifdef TRUSTED_VM
   input_cfg.secure_session = true;
@@ -822,15 +857,20 @@ DisplayError DisplayBuiltIn::SetupDemura() {
   demura_ = std::move(demura);
   if (demura_->Init() != 0) {
     DLOGE("Unable to initialize Demura on Display %d-%d", display_id_, display_type_);
+    demura_.reset();
     return kErrorUndefined;
   }
 
   if (SetupCorrectionLayer() != kErrorNone) {
     DLOGE("Unable to setup Demura layer on Display %d-%d", display_id_, display_type_);
+    demura_->Deinit();
+    demura_.reset();
     return kErrorUndefined;
   }
 
   if (SetDemuraIntfStatus(true)) {
+    demura_->Deinit();
+    demura_.reset();
     return kErrorUndefined;
   }
 
@@ -1112,45 +1152,68 @@ DisplayError DisplayBuiltIn::SetupABC() {
 
 DisplayError DisplayBuiltIn::SetupDemuraT0AndTn() {
   DisplayError error = kErrorNone;
-  int ret = 0, value = 0, panel_id_w = 0;
-  uint64_t panel_id = 0;
+  int ret = 0, value = 0;
+  bool is_primary = IsPrimaryDisplay();
+  auto fail_setup = [this](DisplayError setup_error) {
+    RemovePanelIdFromParserManager();
+    // Core reserves Demura pipes before display objects are created. Release the
+    // reservation even when setup fails before SetupDemura() can mark it as
+    // display-owned (for example, missing license or calibration).
+    if (demura_resources_reserved_) {
+      comp_manager_->FreeDemuraFetchResources(display_id_);
+      demura_resources_reserved_ = false;
+    }
+    comp_manager_->SetDemuraStatusForDisplay(display_id_, false);
+    return setup_error;
+  };
 
-  if (IsPrimaryDisplay()) {
-    Debug::Get()->GetProperty(DEMURA_PRIMARY_PANEL_OVERRIDE_LOW, &panel_id_w);
-    panel_id = static_cast<uint32_t>(panel_id_w);
-    Debug::Get()->GetProperty(DEMURA_PRIMARY_PANEL_OVERRIDE_HIGH, &panel_id_w);
-    panel_id |= ((static_cast<uint64_t>(panel_id_w)) << 32);
+  // Treat this as a reservation owned by the display setup transaction. The
+  // free operation is harmless when Core skipped this display because no
+  // compatible pipe was available.
+  demura_resources_reserved_ = true;
+
+  if (is_primary) {
     Debug::Get()->GetProperty(DISABLE_DEMURA_PRIMARY, &value);
-    DLOGI("panel overide total value for primary display %" PRIu64 "\n", panel_id);
   } else {
-    Debug::Get()->GetProperty(DEMURA_SECONDARY_PANEL_OVERRIDE_LOW, &panel_id_w);
-    panel_id = static_cast<uint32_t>(panel_id_w);
-    Debug::Get()->GetProperty(DEMURA_SECONDARY_PANEL_OVERRIDE_HIGH, &panel_id_w);
-    panel_id |= ((static_cast<uint64_t>(panel_id_w)) << 32);
     Debug::Get()->GetProperty(DISABLE_DEMURA_SECONDARY, &value);
-    DLOGI("panel overide total value for secondary display %" PRIu64 "\n", panel_id);
   }
 
   if (value > 0) {
-    comp_manager_->FreeDemuraFetchResources(display_id_);
+    if (demura_resources_reserved_) {
+      comp_manager_->FreeDemuraFetchResources(display_id_);
+      demura_resources_reserved_ = false;
+    }
     comp_manager_->SetDemuraStatusForDisplay(display_id_, false);
     return kErrorNone;
   } else if (value < 0) {
-    return kErrorUndefined;
+    return fail_setup(kErrorUndefined);
   }
 
+  const uint32_t connector_id = display_id_info_.GetConnId(primary_core_id_);
+  uint64_t connector_panel_id = 0;
+  const uint64_t panel_override = GetDemuraRolePanelIdOverride(is_primary);
   PanelFeaturePropertyInfo info;
-  if (!panel_id) {
-    info.prop_ptr = reinterpret_cast<uint64_t>(&panel_id);
-    info.prop_id = kPanelFeatureDemuraPanelId;
-    ret = prop_intf_->GetPanelFeature(&info);
-    if (ret) {
-      DLOGE("Failed to get panel id, error = %d", ret);
-      return kErrorUndefined;
-    }
+  info.prop_ptr = reinterpret_cast<uint64_t>(&connector_panel_id);
+  info.prop_id = kPanelFeatureDemuraPanelId;
+  ret = prop_intf_->GetPanelFeature(&info);
+  if (ret && !panel_override) {
+    DLOGE("Failed to get Demura panel id for %s display, DPU%u connector %u, error = %d",
+          is_primary ? "primary" : "non-primary", primary_core_id_, connector_id, ret);
+    return fail_setup(kErrorUndefined);
   }
-  panel_id_ = panel_id;
-  DLOGI("panel_id 0x%" PRIu64 "\n", panel_id_);
+
+  // Preserve the legacy role override semantics: an explicit override wins
+  // over the connector-reported panel ID.
+  panel_id_ = panel_override ? panel_override : connector_panel_id;
+  if (!panel_id_) {
+    DLOGE("No Demura panel id for %s display, DPU%u connector %u",
+          is_primary ? "primary" : "non-primary", primary_core_id_, connector_id);
+    return fail_setup(kErrorUndefined);
+  }
+  DLOGI("Demura panel id for %s display DPU%u connector %u: 0x%" PRIx64
+        " (connector property 0x%" PRIx64 ", role override 0x%" PRIx64 ")",
+        is_primary ? "primary" : "non-primary", primary_core_id_, connector_id, panel_id_,
+        connector_panel_id, panel_override);
 
 #if defined SDM_UNIT_TESTING || defined TRUSTED_VM
   demura_allowed_ = true;
@@ -1158,7 +1221,7 @@ DisplayError DisplayBuiltIn::SetupDemuraT0AndTn() {
 #else
   if (!feature_license_factory_) {
     DLOGI("Feature license factory is not available");
-    return kErrorNone;
+    return fail_setup(kErrorNone);
   }
 
   // If DemuraTn license is present only, need to query the unity config from
@@ -1166,7 +1229,7 @@ DisplayError DisplayBuiltIn::SetupDemuraT0AndTn() {
   error = SendPanelIdToParserManager();
   if (error) {
     DLOGE("Failed to setup parser manager, error %d", error);
-    return error;
+    return fail_setup(error);
   }
 
   std::shared_ptr<FeatureLicenseIntf> feat_license_intf =
@@ -1174,12 +1237,12 @@ DisplayError DisplayBuiltIn::SetupDemuraT0AndTn() {
   if (!feat_license_intf) {
     feature_license_factory_ = nullptr;
     DLOGE("Failed to create FeatureLicenseIntf");
-    return kErrorUndefined;
+    return fail_setup(kErrorUndefined);
   }
   ret = feat_license_intf->Init();
   if (ret) {
     DLOGE("Failed to init FeatureLicenseIntf");
-    return kErrorUndefined;
+    return fail_setup(kErrorUndefined);
   }
 
   GenericPayload demura_pl, aa_pl, out_pl;
@@ -1187,14 +1250,14 @@ DisplayError DisplayBuiltIn::SetupDemuraT0AndTn() {
   ret = demura_pl.CreatePayload<DemuraValidatePermissionInput>(demura_input);
   if (ret) {
     DLOGE("Failed to create the payload. Error:%d", ret);
-    return kErrorUndefined;
+    return fail_setup(kErrorUndefined);
   }
 
   bool *allowed = nullptr;
   ret = out_pl.CreatePayload<bool>(allowed);
   if (ret) {
     DLOGE("Failed to create the payload. Error:%d", ret);
-    return kErrorUndefined;
+    return fail_setup(kErrorUndefined);
   }
 
   demura_input->id = kDemura;
@@ -1210,7 +1273,7 @@ DisplayError DisplayBuiltIn::SetupDemuraT0AndTn() {
   ret = aa_pl.CreatePayload<AntiAgingValidatePermissionInput>(aa_input);
   if (ret) {
     DLOGE("Failed to create the payload. Error:%d", ret);
-    return kErrorUndefined;
+    return fail_setup(kErrorUndefined);
   }
 
   aa_input->id = kAntiAging;
@@ -1230,11 +1293,17 @@ DisplayError DisplayBuiltIn::SetupDemuraT0AndTn() {
     error = SetupDemuraT0();
     if (error) {
       DLOGE("Failed to setup demura T0, error %d", error);
-      return error;
+      return fail_setup(error);
     }
   }
 
-  if (demura_allowed_ && demuratn_allowed_ && demuratn_factory_) {
+  if (!demura_allowed_) {
+    // DemuraT0 was not licensed for this display. Release the per-display
+    // reservation, while keeping the other displays independent.
+    return fail_setup(kErrorNone);
+  }
+
+  if (demuratn_allowed_ && demuratn_factory_) {
     demuratn_user_disabled_ = GetDemuraTnUserCtrl();
     if (!demuratn_user_disabled_) {
       error = SetupDemuraTn();
@@ -1254,10 +1323,15 @@ DisplayError DisplayBuiltIn::SetupDemuraT0() {
   if (error != kErrorNone) {
     DLOGE("Demura failed to initialize on display %d-%d, Error %d", display_id_, display_type_,
           error);
-    comp_manager_->FreeDemuraFetchResources(display_id_);
+    if (demura_resources_reserved_) {
+      comp_manager_->FreeDemuraFetchResources(display_id_);
+      demura_resources_reserved_ = false;
+    }
     comp_manager_->SetDemuraStatusForDisplay(display_id_, false);
     if (demura_) {
       SetDemuraIntfStatus(false);
+      demura_->Deinit();
+      demura_.reset();
     }
   }
 
@@ -1265,29 +1339,79 @@ DisplayError DisplayBuiltIn::SetupDemuraT0() {
 }
 
 DisplayError DisplayBuiltIn::SendPanelIdToParserManager() {
-  DisplayError error = kErrorNone;
-  int ret = 0;
-
   if (!pm_intf_) {
     DLOGE("Invalid Parser Manager intf");
     return kErrorUndefined;
   }
 
-  std::vector<uint64_t> *panel_ids;
+  if (parser_panel_registered_) {
+    return kErrorNone;
+  }
+
+  if (!demura_parser_context_) {
+    std::vector<uint64_t> panel_ids = {panel_id_};
+    DisplayError error = SetParserManagerPanelIds(panel_ids);
+    if (error == kErrorNone) {
+      parser_panel_registered_ = true;
+    }
+    return error;
+  }
+
+  auto set_panel_ids = [this](const std::vector<uint64_t> &panel_ids) {
+    return SetParserManagerPanelIds(panel_ids) == kErrorNone;
+  };
+  if (!demura_parser_context_->AddPanelId(panel_id_, set_panel_ids)) {
+    return kErrorResources;
+  }
+
+  parser_panel_registered_ = true;
+  return kErrorNone;
+}
+
+DisplayError DisplayBuiltIn::RemovePanelIdFromParserManager() {
+  if (!parser_panel_registered_) {
+    return kErrorNone;
+  }
+
+  if (!demura_parser_context_) {
+    parser_panel_registered_ = false;
+    return kErrorNone;
+  }
+
+  auto set_panel_ids = [this](const std::vector<uint64_t> &panel_ids) {
+    return SetParserManagerPanelIds(panel_ids) == kErrorNone;
+  };
+  if (!demura_parser_context_->RemovePanelId(panel_id_, set_panel_ids)) {
+    return kErrorResources;
+  }
+
+  parser_panel_registered_ = false;
+  return kErrorNone;
+}
+
+DisplayError DisplayBuiltIn::SetParserManagerPanelIds(
+    const std::vector<uint64_t> &panel_ids) {
+  if (!pm_intf_) {
+    DLOGE("Invalid Parser Manager intf");
+    return kErrorUndefined;
+  }
+
+  std::vector<uint64_t> *panel_ids_payload = nullptr;
   GenericPayload in;
-  ret = in.CreatePayload<std::vector<uint64_t>>(panel_ids);
+  int ret = in.CreatePayload<std::vector<uint64_t>>(panel_ids_payload);
   if (ret) {
     DLOGE("Failed to create payload for panel ids, error = %d", ret);
     return kErrorResources;
   }
-  panel_ids->push_back(panel_id_);
+  *panel_ids_payload = panel_ids;
 
   if ((ret = pm_intf_->SetParameter(kDemuraParserManagerParamPanelIds, in))) {
-    DLOGE("Failed to set the panel ids to the parser manager");
+    DLOGE("Failed to set %zu panel ids to the parser manager, error = %d", panel_ids.size(),
+          ret);
     return kErrorResources;
   }
 
-  return error;
+  return kErrorNone;
 }
 
 DisplayError DisplayBuiltIn::SetupDemuraTn() {

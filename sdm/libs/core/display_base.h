@@ -52,6 +52,7 @@
 #include <mutex>
 #include <thread>
 #include <condition_variable>  // NOLINT
+#include <memory>
 #include <string>
 #include <vector>
 #include <atomic>
@@ -127,6 +128,111 @@ struct DeferFpsConfig {
     dirty = false;
     apply = false;
   }
+};
+
+// One SDM core shares a parser manager across its Demura-capable displays.
+// Keep calibration bundles reference-counted so one display teardown does not
+// drop a parser that another display is still using.
+struct DemuraParserManagerContext {
+  std::shared_ptr<DemuraParserManagerIntf> parser_manager = nullptr;
+  mutable std::mutex mutex;
+  std::map<uint64_t, uint32_t> panel_id_ref_counts;
+  std::vector<uint64_t> panel_id_order;
+
+  std::shared_ptr<DemuraParserManagerIntf> GetParserManager() const {
+    std::lock_guard<std::mutex> lock(mutex);
+    return parser_manager;
+  }
+
+  void SetParserManager(const std::shared_ptr<DemuraParserManagerIntf> &manager) {
+    std::lock_guard<std::mutex> lock(mutex);
+    parser_manager = manager;
+  }
+
+  template <typename SetPanelIds>
+  bool AddPanelId(uint64_t panel_id, const SetPanelIds &set_panel_ids) {
+    if (!panel_id) {
+      return false;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex);
+    auto result = panel_id_ref_counts.emplace(panel_id, 1);
+    if (!result.second) {
+      ++result.first->second;
+      return true;
+    }
+    panel_id_order.push_back(panel_id);
+
+    if (set_panel_ids(GetPanelIdsLocked())) {
+      return true;
+    }
+
+    RemovePanelIdLocked(panel_id);
+    panel_id_order.pop_back();
+    return false;
+  }
+
+  template <typename SetPanelIds>
+  bool RemovePanelId(uint64_t panel_id, const SetPanelIds &set_panel_ids) {
+    if (!panel_id) {
+      return true;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex);
+    auto it = panel_id_ref_counts.find(panel_id);
+    if (it == panel_id_ref_counts.end()) {
+      return true;
+    }
+
+    if (it->second > 1) {
+      --it->second;
+      return true;
+    }
+
+    size_t order_index = 0;
+    while (order_index < panel_id_order.size() && panel_id_order[order_index] != panel_id) {
+      ++order_index;
+    }
+    RemovePanelIdLocked(panel_id);
+    if (order_index < panel_id_order.size()) {
+      panel_id_order.erase(panel_id_order.begin() + order_index);
+    }
+    if (panel_id_ref_counts.empty() || set_panel_ids(GetPanelIdsLocked())) {
+      return true;
+    }
+
+    panel_id_ref_counts[panel_id] = 1;
+    if (order_index > panel_id_order.size()) {
+      order_index = panel_id_order.size();
+    }
+    panel_id_order.insert(panel_id_order.begin() + order_index, panel_id);
+    return false;
+  }
+
+  void Reset() {
+    std::lock_guard<std::mutex> lock(mutex);
+    panel_id_ref_counts.clear();
+    panel_id_order.clear();
+    parser_manager.reset();
+  }
+
+private:
+  void RemovePanelIdLocked(uint64_t panel_id) {
+    auto it = panel_id_ref_counts.find(panel_id);
+    if (it == panel_id_ref_counts.end()) {
+      return;
+    }
+    if (it->second > 1) {
+      --it->second;
+    } else {
+      panel_id_ref_counts.erase(it);
+    }
+  }
+
+  std::vector<uint64_t> GetPanelIdsLocked() const {
+    return panel_id_order;
+  }
+
 };
 
 
@@ -467,6 +573,7 @@ class DisplayBase : public DisplayInterface, public CompManagerEventHandler {
   DisplayError GetPendingDisplayState(DisplayState *disp_state);
   void SetPendingPowerState(DisplayState state);
   DisplayError SetupPanelFeatureFactory();
+  uint64_t GetDemuraRolePanelIdOverride(bool is_primary) const;
   void CommitThread();
   virtual void HandleAsyncCommit();
   void MMRMEvent(uint32_t clk);

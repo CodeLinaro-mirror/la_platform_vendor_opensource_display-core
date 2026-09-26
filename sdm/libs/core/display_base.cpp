@@ -36,6 +36,7 @@
 #include <utils/rect.h>
 #include <utils/utils.h>
 #include <drm_interface.h>
+#include <display_properties.h>
 #include <private/hw_info_interface.h>
 
 #include <iomanip>
@@ -619,6 +620,24 @@ DisplayError DisplayBase::SetupPanelFeatureFactory() {
 
   DLOGI("Setup pf factory and prop intf for Panel Features");
   return kErrorNone;
+}
+
+uint64_t DisplayBase::GetDemuraRolePanelIdOverride(bool is_primary) const {
+  auto get_override = [](const char *low_property, const char *high_property) {
+    int panel_id_word = 0;
+    uint64_t panel_id = 0;
+
+    Debug::Get()->GetProperty(low_property, &panel_id_word);
+    panel_id = static_cast<uint32_t>(panel_id_word);
+    panel_id_word = 0;
+    Debug::Get()->GetProperty(high_property, &panel_id_word);
+    return panel_id | (static_cast<uint64_t>(static_cast<uint32_t>(panel_id_word)) << 32);
+  };
+
+  return is_primary
+             ? get_override(DEMURA_PRIMARY_PANEL_OVERRIDE_LOW, DEMURA_PRIMARY_PANEL_OVERRIDE_HIGH)
+             : get_override(DEMURA_SECONDARY_PANEL_OVERRIDE_LOW,
+                            DEMURA_SECONDARY_PANEL_OVERRIDE_HIGH);
 }
 
 DisplayError DisplayBase::NoiseInit() {
