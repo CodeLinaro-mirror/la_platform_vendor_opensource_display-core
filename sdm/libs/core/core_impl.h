@@ -123,7 +123,7 @@ class CoreImpl : public CoreInterface {
   void ReleaseDemuraResources();
   DisplayError CreateNullDisplayLocked(DisplayInterface **intf);
   DisplayError HandleNullDisplay();
-  DisplayError ReserveDemuraResources(std::map<uint32_t, uint8_t> required_demura_fetch_cnt);
+  DisplayError ReserveDemuraResources(MultiDpuDemuraMap required_demura_fetch_cnt);
   DisplayError ReserveABCResources(std::map<uint32_t, uint8_t> required_abc_fetch_cnt);
 
   Locker locker_;

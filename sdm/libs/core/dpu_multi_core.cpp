@@ -1001,6 +1001,14 @@ PanelFeaturePropertyIntf *DPUMultiCore::GetPanelFeaturePropertyIntf() {
   return hw_intf_.at(core_ids_[0])->GetPanelFeaturePropertyIntf();
 }
 
+PanelFeaturePropertyIntf *DPUMultiCore::GetPanelFeaturePropertyIntf(uint32_t core_id) {
+  auto it = hw_intf_.find(core_id);
+  if (it == hw_intf_.end() || !it->second) {
+    return nullptr;
+  }
+  return it->second->GetPanelFeaturePropertyIntf();
+}
+
 void DPUMultiCore::GetHWInterface(HWInterface **intf) {
   *intf = hw_intf_.at(core_ids_[0]);
 }

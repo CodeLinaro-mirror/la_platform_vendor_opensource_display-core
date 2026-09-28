@@ -152,9 +152,9 @@ DisplayError DisplayPluggable::Init() {
                                     &hw_events_intf_);
   if (error != kErrorNone) {
     DisplayBase::Deinit();
-    DestroyDPUCoreMux();
     DLOGE("Failed to create hardware events interface. Error = %d for display %d-%d", error,
           display_id_, display_type_);
+    return error;
   }
 
   master_hw_events_intf_ = hw_events_intf_[primary_core_id_];
@@ -232,6 +232,7 @@ DisplayError DisplayPluggable::Init() {
 }
 
 DisplayError DisplayPluggable::Deinit() {
+  DisplayError error = kErrorNone;
   {
     ClientLock lock(disp_mutex_);
 
@@ -244,7 +245,12 @@ DisplayError DisplayPluggable::Deinit() {
       demura_.reset();
     }
 
-    RemovePanelIdFromParserManager();
+    DisplayError parser_error = RemovePanelIdFromParserManager();
+    if (parser_error != kErrorNone) {
+      DLOGE("Failed to remove panel id 0x%" PRIx64 " from parser manager, error = %d", panel_id_,
+            parser_error);
+      error = parser_error;
+    }
 
     if (demura_resources_reserved_) {
       comp_manager_->FreeDemuraFetchResources(display_id_);
@@ -260,7 +266,8 @@ DisplayError DisplayPluggable::Deinit() {
     event_proxy_info_.Deinit();
   }
 
-  return DisplayBase::Deinit();
+  DisplayError base_error = DisplayBase::Deinit();
+  return error != kErrorNone ? error : base_error;
 }
 
 DisplayError DisplayPluggable::GetStcColorModes(snapdragoncolor::ColorModeList *mode_list) {
@@ -2042,18 +2049,38 @@ DisplayError DisplayPluggable::RemovePanelIdFromParserManager() {
 
   if (!demura_parser_context_) {
     parser_panel_registered_ = false;
-    return kErrorNone;
+    if (!pm_intf_) {
+      return kErrorNone;
+    }
+    GenericPayload dummy;
+    int ret = pm_intf_->SetParameter(kDemuraParserManagerParamReleaseParsers, dummy);
+    if (ret) {
+      DLOGE("Failed to release parser manager parsers, error = %d", ret);
+    }
+    pm_intf_->Deinit();
+    pm_intf_.reset();
+    return ret ? kErrorResources : kErrorNone;
   }
 
   auto set_panel_ids = [this](const std::vector<uint64_t> &panel_ids) {
     return SetParserManagerPanelIds(panel_ids) == kErrorNone;
   };
+  DisplayError error = kErrorNone;
   if (!demura_parser_context_->RemovePanelId(panel_id_, set_panel_ids)) {
-    return kErrorResources;
+    DLOGE("Failed to reconfigure parser manager after removing panel id 0x%" PRIx64, panel_id_);
+    error = kErrorResources;
   }
 
   parser_panel_registered_ = false;
-  return kErrorNone;
+  if (demura_parser_context_->Empty()) {
+    GenericPayload dummy;
+    int ret = pm_intf_ ? pm_intf_->SetParameter(kDemuraParserManagerParamReleaseParsers, dummy) : 0;
+    if (ret) {
+      DLOGE("Failed to release parser manager parsers after last panel removal, error = %d", ret);
+      error = kErrorResources;
+    }
+  }
+  return error;
 }
 
 DisplayError DisplayPluggable::SetParserManagerPanelIds(
@@ -2175,8 +2202,8 @@ DisplayError DisplayPluggable::SetupDemura() {
 
 DisplayError DisplayPluggable::SetupDemuraT0() {
   auto fail_setup = [this](DisplayError error) {
-    CleanupDemuraSetup();
-    return error;
+    DisplayError cleanup_error = CleanupDemuraSetup();
+    return error != kErrorNone ? error : cleanup_error;
   };
 
   // Core reserves Demura pipes before display objects are created. Mark the
@@ -2205,17 +2232,36 @@ DisplayError DisplayPluggable::SetupDemuraT0() {
   }
 
   uint64_t panel_id = 0;
-  PanelFeaturePropertyInfo info;
   uint64_t connector_panel_id = 0;
-  info.prop_ptr = reinterpret_cast<uint64_t>(&connector_panel_id);
-  info.prop_id = kPanelFeatureDemuraPanelId;
-  int ret = prop_intf_->GetPanelFeature(&info);
   const uint32_t connector_id = display_id_info_.GetConnId(primary_core_id_);
   const uint64_t panel_override = GetDemuraRolePanelIdOverride(is_primary);
-  if (ret && !panel_override) {
-    DLOGE("Failed to get Demura panel id for %s pluggable display, DPU%u connector %u, error = %d",
-          is_primary ? "primary" : "non-primary", primary_core_id_, connector_id, ret);
-    return fail_setup(kErrorUndefined);
+  const uint32_t core_id_map = display_id_info_.GetCoreIdMap();
+  for (uint32_t core_id = 0; core_id < 32; core_id++) {
+    if (!(core_id_map & (1U << core_id))) {
+      continue;
+    }
+    PanelFeaturePropertyIntf *core_prop_intf =
+        dpu_core_mux_->GetPanelFeaturePropertyIntf(core_id);
+    if (!core_prop_intf) {
+      continue;
+    }
+
+    uint64_t core_panel_id = 0;
+    PanelFeaturePropertyInfo core_info = {};
+    core_info.prop_ptr = reinterpret_cast<uint64_t>(&core_panel_id);
+    core_info.prop_id = kPanelFeatureDemuraPanelId;
+    int ret = core_prop_intf->GetPanelFeature(&core_info);
+    if (ret || !core_panel_id) {
+      DLOGW("No Demura panel id from pluggable display %u DPU %u, error = %d", display_id_,
+            core_id, ret);
+      continue;
+    }
+    if (connector_panel_id && connector_panel_id != core_panel_id) {
+      DLOGE("Conflicting Demura panel ids for display %u: 0x%" PRIx64 " and 0x%" PRIx64,
+            display_id_, connector_panel_id, core_panel_id);
+      return fail_setup(kErrorUndefined);
+    }
+    connector_panel_id = core_panel_id;
   }
 
   // Preserve the legacy role override semantics: an explicit override wins
@@ -2281,7 +2327,7 @@ DisplayError DisplayPluggable::SetupDemuraT0() {
     return fail_setup(kErrorUndefined);
   }
 
-  ret = feature_license_intf->Init();
+  int ret = feature_license_intf->Init();
   if (ret) {
     DLOGE("Failed to init FeatureLicenseIntf");
     return fail_setup(kErrorUndefined);
@@ -2343,7 +2389,8 @@ DisplayError DisplayPluggable::SetupDemuraT0() {
   return kErrorNone;
 }
 
-void DisplayPluggable::CleanupDemuraSetup() {
+DisplayError DisplayPluggable::CleanupDemuraSetup() {
+  DisplayError error = kErrorNone;
   if (demura_) {
     int current_idx = (demura_current_idx_ >= 0) ? demura_current_idx_ : kDemuraDefaultIdx;
     SetDemuraIntfStatus(false, current_idx);
@@ -2358,11 +2405,15 @@ void DisplayPluggable::CleanupDemuraSetup() {
   demura_current_idx_ = -1;
   demura_dynamic_enabled_ = true;
   comp_manager_->SetDemuraStatusForDisplay(display_id_, false);
-  RemovePanelIdFromParserManager();
+  error = RemovePanelIdFromParserManager();
+  if (error != kErrorNone) {
+    DLOGE("Failed to clean parser manager state for display %u, error = %d", display_id_, error);
+  }
   if (demura_resources_reserved_) {
     comp_manager_->FreeDemuraFetchResources(display_id_);
     demura_resources_reserved_ = false;
   }
+  return error;
 }
 
 int DisplayPluggable::SetDemuraIntfStatus(bool enable, int current_idx) {

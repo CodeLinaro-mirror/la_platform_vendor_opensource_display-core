@@ -73,6 +73,7 @@ class DPUMultiCore : public DPUCoreMux {
   DisplayError SetBlendSpace(const PrimariesTransfer &blend_space);
   DisplayError EnableSelfRefresh(SelfRefreshState self_refresh_state);
   PanelFeaturePropertyIntf *GetPanelFeaturePropertyIntf();
+  PanelFeaturePropertyIntf *GetPanelFeaturePropertyIntf(uint32_t core_id);
   DisplayError GetFeatureSupportStatus(const HWFeature feature, uint32_t *status);
   void FlushConcurrentWriteback();
   DisplayError SetAlternateDisplayConfig(uint32_t *alt_config);

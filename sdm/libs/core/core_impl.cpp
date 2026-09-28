@@ -287,6 +287,12 @@ DisplayError CoreImpl::CreateDisplay(SDMDisplayType type, DisplayEventHandler *e
 
   DisplayError error = display_base->Init();
   if (error != kErrorNone) {
+    if (display_base->IsInitialized()) {
+      DisplayError cleanup_error = display_base->Deinit();
+      if (cleanup_error != kErrorNone) {
+        DLOGW("Failed to clean up display after Init failure, error = %d", cleanup_error);
+      }
+    }
     delete display_base;
     return error;
   }
@@ -364,6 +370,13 @@ DisplayError CoreImpl::CreateDisplay(int32_t display_id, DisplayEventHandler *ev
 
   DisplayError error = display_base->Init();
   if (error != kErrorNone) {
+    if (display_base->IsInitialized()) {
+      DisplayError cleanup_error = display_base->Deinit();
+      if (cleanup_error != kErrorNone) {
+        DLOGW("Failed to clean up display %d after Init failure, error = %d", display_id,
+              cleanup_error);
+      }
+    }
     delete display_base;
     return error;
   }
@@ -414,10 +427,10 @@ DisplayError CoreImpl::DestroyDisplay(DisplayInterface *intf) {
   }
 
   DisplayBase *display_base = static_cast<DisplayBase *>(intf);
-  display_base->Deinit();
+  DisplayError error = display_base->Deinit();
   delete display_base;
 
-  return kErrorNone;
+  return error;
 }
 
 DisplayError CoreImpl::DestroyNullDisplay(DisplayInterface *intf) {
@@ -665,8 +678,7 @@ DisplayError CoreImpl::ReserveABCResources(std::map<uint32_t, uint8_t> required_
   return err;
 }
 
-DisplayError CoreImpl::ReserveDemuraResources(
-    std::map<uint32_t, uint8_t> required_demura_fetch_cnt) {
+DisplayError CoreImpl::ReserveDemuraResources(MultiDpuDemuraMap required_demura_fetch_cnt) {
   DisplayError err = kErrorNone;
   int primary_off = 0;
   int secondary_off = 0;
@@ -700,13 +712,17 @@ DisplayError CoreImpl::ReserveDemuraResources(
       continue;
     }
 
-    ++r;
+    if (r->second.empty()) {
+      r = required_demura_fetch_cnt.erase(r);
+    } else {
+      ++r;
+    }
   }
 
   // Reserve primary first, then grant each non-primary independently. A platform may expose
   // more DP connectors than Demura-capable fetch pipes; in that case the extra non-primary
   // displays must keep rendering normally instead of making the primary display lose Demura.
-  std::vector<std::pair<uint32_t, uint8_t>> ordered_requests;
+  std::vector<std::pair<uint32_t, std::map<uint32_t, uint8_t>>> ordered_requests;
   ordered_requests.reserve(required_demura_fetch_cnt.size());
   for (const auto &request : required_demura_fetch_cnt) {
     ordered_requests.push_back(request);
@@ -727,34 +743,38 @@ DisplayError CoreImpl::ReserveDemuraResources(
     return err;
   }
 
-  auto get_splash_resource_count = [&fetch_resource_cnt](uint32_t display_id) {
+  auto get_splash_resource_count = [&fetch_resource_cnt](uint32_t display_id,
+                                                         uint32_t core_id) {
     auto direct = fetch_resource_cnt.find(display_id);
     if (direct != fetch_resource_cnt.end()) {
-      uint8_t count = 0;
-      for (const auto &core_count : direct->second) {
-        count += core_count.second;
+      auto core_count = direct->second.find(core_id);
+      if (core_count != direct->second.end()) {
+        return core_count->second;
       }
-      return count;
     }
 
     // Splash metadata is recorded before SDM merges the per-DPU display IDs.
     // Match each single-DPU entry back to a merged display by core and connector
     // identity instead of treating the merged ID as a new resource owner.
     const uint32_t display_core_map = DisplayId::GetCoreIdMap(display_id);
+    if (!(display_core_map & (1U << core_id))) {
+      return static_cast<uint8_t>(0);
+    }
     uint8_t count = 0;
     for (const auto &entry : fetch_resource_cnt) {
       const uint32_t entry_core_map = DisplayId::GetCoreIdMap(entry.first);
-      if (!entry_core_map || (entry_core_map & ~display_core_map)) {
+      if (!entry_core_map || !(entry_core_map & (1U << core_id)) ||
+          (entry_core_map & ~display_core_map)) {
         continue;
       }
 
       bool same_display = true;
-      for (uint32_t core_id = 0; core_id < 32; ++core_id) {
-        if (!(entry_core_map & (1U << core_id))) {
+      for (uint32_t entry_core_id = 0; entry_core_id < 32; ++entry_core_id) {
+        if (!(entry_core_map & (1U << entry_core_id))) {
           continue;
         }
-        if (DisplayId::GetConnId(entry.first, core_id) !=
-            DisplayId::GetConnId(display_id, core_id)) {
+        if (DisplayId::GetConnId(entry.first, entry_core_id) !=
+            DisplayId::GetConnId(display_id, entry_core_id)) {
           same_display = false;
           break;
         }
@@ -763,76 +783,90 @@ DisplayError CoreImpl::ReserveDemuraResources(
         continue;
       }
 
-      for (const auto &core_count : entry.second) {
-        count += core_count.second;
+      auto core_count = entry.second.find(core_id);
+      if (core_count != entry.second.end()) {
+        count += core_count->second;
       }
     }
     return count;
   };
 
   for (const auto &req : ordered_requests) {
-    uint8_t cnt = get_splash_resource_count(req.first);
-    uint8_t req_cnt = req.second;
     auto display_info = hw_displays_info_.find(req.first);
     const bool is_primary = display_info != hw_displays_info_.end() && display_info->second.is_primary;
-    if (req_cnt != cnt && cnt != 0) {
-      DLOGE("Cont Splash only allocated %u pipes for Demura, but %u is needed", cnt, req_cnt);
-      if (is_primary) {
-        rollback_reservations();
-        return kErrorDriverData;
-      }
-      // Do not let a partially matching continuous-splash allocation reach
-      // DisplayPluggable/DisplayBuiltIn as if it were a valid reservation.
-      // The display will then follow the normal non-Demura path.
-      comp_mgr_.FreeDemuraFetchResources(req.first);
-      DLOGW("Skipping Demura for non-primary display %u because the splash reservation is "
-            "incompatible", req.first);
-      continue;
-    }
-    if (req_cnt != 0 && cnt == 0) {
-      DLOGI("[%u] Needs Demura resources %u", req.first, req_cnt);
-      // Reserving demura resources requires knowledge of which rect to reserve when the req_cnt
-      // is 1. As the HW pipeline for any display is not known yet, we shall assume primary display
-      // takes 0 and non-primary takes 1. When req_cnt == 2 (Dual LM topology usecase), pass in -1
-      // For rest of the topology return error as they are not supported for demura.
-      int8_t preferred_rect = -1;
-      if (req_cnt == 1) {
-        preferred_rect = is_primary ? 0 : 1;
-        DLOGI("[%u] is single LM. Requesting Demura rect %d", req.first, preferred_rect);
-      } else if (req_cnt == 2) {
-        preferred_rect = -1;
-      } else {
-        DLOGE("Invalid demura Requirement count = %d", req_cnt);
+    bool skip_display = false;
+
+    for (const auto &core_req : req.second) {
+      const uint32_t core_id = core_req.first;
+      const uint8_t req_cnt = core_req.second;
+      const uint8_t cnt = get_splash_resource_count(req.first, core_id);
+      if (req_cnt != cnt && cnt != 0) {
+        DLOGE("Cont Splash DPU%u only allocated %u pipes for Demura, but %u is needed for "
+              "display %u", core_id, cnt, req_cnt, req.first);
         if (is_primary) {
+          // The current display may already have a reservation for an earlier
+          // DPU. Release it before rolling back displays completed earlier.
+          comp_mgr_.FreeDemuraFetchResources(req.first);
           rollback_reservations();
-          return kErrorResources;
+          return kErrorDriverData;
         }
-        DLOGW("Skipping Demura for non-primary display %u with unsupported requirement %u",
-              req.first, req_cnt);
+        skip_display = true;
+        break;
+      }
+      if (req_cnt == 0 || cnt != 0) {
         continue;
       }
 
-      err = comp_mgr_.ReserveDemuraFetchResources(req.first, preferred_rect);
+      // The topology count is per DPU. A count of two means dual-LM on this
+      // DPU only; two separate DPU entries with count one must be reserved as
+      // two single-LM requests instead of being collapsed into dual-LM.
+      int8_t preferred_rect = -1;
+      if (req_cnt == 1) {
+        preferred_rect = is_primary ? 0 : 1;
+      } else if (req_cnt != 2) {
+        DLOGE("Invalid Demura requirement count %u for display %u DPU %u", req_cnt, req.first,
+              core_id);
+        if (is_primary) {
+          comp_mgr_.FreeDemuraFetchResources(req.first);
+          rollback_reservations();
+          return kErrorResources;
+        }
+        skip_display = true;
+        break;
+      }
+
+      const uint32_t connector_id = DisplayId::GetConnId(req.first, core_id);
+      const uint32_t core_display_id = DisplayId(core_id, connector_id).GetDisplayId();
+      DLOGI("[%u] DPU%u needs Demura resources %u, reserving display ID %u rect %d", req.first,
+            core_id, req_cnt, core_display_id, preferred_rect);
+      err = comp_mgr_.ReserveDemuraFetchResources(core_display_id, preferred_rect);
       if (err != kErrorNone && !is_primary && req_cnt == 1 && preferred_rect == 1) {
-        // Rect 1 is the legacy preference for a non-primary display. With more
-        // than one non-primary connector, a later display may legitimately
-        // need a real rect instead. Do not pass -1 here: that means a dual-LM
-        // pair to PipeAlloc, not "either rect" for a single-LM display.
-        DLOGW("Retrying non-primary Demura reservation for display %u on rect 0", req.first);
-        err = comp_mgr_.ReserveDemuraFetchResources(req.first, 0);
+        // Rect 1 is the legacy preference for a non-primary display. Retry the
+        // same DPU on rect 0 without changing the single-LM topology.
+        DLOGW("Retrying non-primary Demura reservation for display %u DPU %u on rect 0",
+              req.first, core_id);
+        err = comp_mgr_.ReserveDemuraFetchResources(core_display_id, 0);
       }
       if (err != kErrorNone) {
         if (is_primary) {
-          DLOGE("Failed to reserve primary Demura resources error = %d", err);
+          DLOGE("Failed to reserve primary Demura resources for display %u DPU %u error = %d",
+                req.first, core_id, err);
+          comp_mgr_.FreeDemuraFetchResources(req.first);
           rollback_reservations();
           return err;
         }
-        DLOGW("Skipping Demura for non-primary display %u because resources are unavailable, "
-              "error = %d", req.first, err);
-        continue;
+        DLOGW("Skipping Demura for non-primary display %u because DPU %u resources are "
+              "unavailable, error = %d", req.first, core_id, err);
+        skip_display = true;
+        break;
       }
-      newly_reserved_display_ids.push_back(req.first);
     }
+
+    if (skip_display) {
+      comp_mgr_.FreeDemuraFetchResources(req.first);
+      continue;
+    }
+    newly_reserved_display_ids.push_back(req.first);
   }
 
   demura_display_ids_.insert(demura_display_ids_.end(), newly_reserved_display_ids.begin(),
@@ -861,7 +895,8 @@ DisplayError CoreImpl::ReserveDemuraPipeResources() {
   comp_mgr_.SetDemuraStatus(true);
   // Collect Demura requirements from every DPU and map each connector back to
   // the full SDM display ID, including the DPU core bit.
-  std::map<uint32_t, uint8_t> required_demura_fetch_cnt;
+  std::map<uint32_t, uint8_t> required_abc_fetch_cnt;
+  MultiDpuDemuraMap required_demura_fetch_cnt;
   for (auto hw_info = hw_info_intf_.Begin(); hw_info != hw_info_intf_.End(); hw_info++) {
     std::map<uint32_t, uint8_t> dpu_required_demura_fetch_cnt;
     if ((err = hw_info->second->GetRequiredDemuraFetchResourceCount(
@@ -891,7 +926,8 @@ DisplayError CoreImpl::ReserveDemuraPipeResources() {
 
       DLOGI("Demura connector DPU%u:%u maps to display %u count %u", hw_info->first,
             requirement.first, disp_id, requirement.second);
-      required_demura_fetch_cnt[disp_id] += requirement.second;
+      required_abc_fetch_cnt[disp_id] += requirement.second;
+      required_demura_fetch_cnt[disp_id][hw_info->first] += requirement.second;
     }
   }
 
@@ -902,7 +938,7 @@ DisplayError CoreImpl::ReserveDemuraPipeResources() {
   }
 
   if (enable_abc) {
-    if ((err = ReserveABCResources(required_demura_fetch_cnt)) != kErrorNone) {
+    if ((err = ReserveABCResources(required_abc_fetch_cnt)) != kErrorNone) {
       DLOGE("Failed to reserve ABC feature resources error = %d", err);
       return err;
     }

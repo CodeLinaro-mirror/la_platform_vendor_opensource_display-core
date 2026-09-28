@@ -367,6 +367,7 @@ DisplayError DisplayBase::Init() {
   InitBorderLayers();
   // Assume unified draw is supported.
   unified_draw_supported_ = true;
+  init_done_ = true;
 
   return kErrorNone;
 
@@ -525,6 +526,7 @@ DisplayError DisplayBase::Deinit() {
   for (auto& it : cached_framebuffer_) {
     CloseFd(&it.second.planes[0].fd);
   }
+  init_done_ = false;
 #ifdef TRUSTED_VM
   // release free memory from the heap, needed for Trusted_VM due to the limited
   // carveout size
@@ -552,7 +554,16 @@ DisplayError DisplayBase::SetupPanelFeatureFactory() {
     return kErrorResources;
   }
 
-  prop_intf_ = hw_intf_->GetPanelFeaturePropertyIntf();
+  prop_intf_ = nullptr;
+  for (uint32_t core_id = 0; core_id < core_id_.size(); core_id++) {
+    if (!core_id_[core_id]) {
+      continue;
+    }
+    prop_intf_ = dpu_core_mux_->GetPanelFeaturePropertyIntf(core_id);
+    if (prop_intf_) {
+      break;
+    }
+  }
   if (!prop_intf_) {
     DLOGW("Failed to create PanelFeaturePropertyIntf");
     pf_factory_ = nullptr;

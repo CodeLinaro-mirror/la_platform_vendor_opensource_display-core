@@ -95,6 +95,9 @@ class DPUCoreMux {
   virtual DisplayError SetBlendSpace(const PrimariesTransfer &blend_space) = 0;
   virtual DisplayError EnableSelfRefresh(SelfRefreshState self_refresh_state) = 0;
   virtual PanelFeaturePropertyIntf *GetPanelFeaturePropertyIntf() = 0;
+  virtual PanelFeaturePropertyIntf *GetPanelFeaturePropertyIntf(uint32_t /*core_id*/) {
+    return GetPanelFeaturePropertyIntf();
+  }
   virtual DisplayError GetFeatureSupportStatus(const HWFeature feature, uint32_t *status) = 0;
   virtual void FlushConcurrentWriteback() = 0;
   virtual DisplayError SetAlternateDisplayConfig(uint32_t *alt_config) = 0;

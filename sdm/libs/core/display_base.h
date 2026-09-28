@@ -138,6 +138,7 @@ struct DemuraParserManagerContext {
   mutable std::mutex mutex;
   std::map<uint64_t, uint32_t> panel_id_ref_counts;
   std::vector<uint64_t> panel_id_order;
+  bool parser_state_dirty = false;
 
   std::shared_ptr<DemuraParserManagerIntf> GetParserManager() const {
     std::lock_guard<std::mutex> lock(mutex);
@@ -159,14 +160,21 @@ struct DemuraParserManagerContext {
     auto result = panel_id_ref_counts.emplace(panel_id, 1);
     if (!result.second) {
       ++result.first->second;
-      return true;
+      if (!parser_state_dirty || set_panel_ids(GetPanelIdsLocked())) {
+        parser_state_dirty = false;
+        return true;
+      }
+      --result.first->second;
+      return false;
     }
     panel_id_order.push_back(panel_id);
 
     if (set_panel_ids(GetPanelIdsLocked())) {
+      parser_state_dirty = false;
       return true;
     }
 
+    parser_state_dirty = true;
     RemovePanelIdLocked(panel_id);
     panel_id_order.pop_back();
     return false;
@@ -186,7 +194,14 @@ struct DemuraParserManagerContext {
 
     if (it->second > 1) {
       --it->second;
-      return true;
+      if (!parser_state_dirty) {
+        return true;
+      }
+      if (set_panel_ids(GetPanelIdsLocked())) {
+        parser_state_dirty = false;
+        return true;
+      }
+      return false;
     }
 
     size_t order_index = 0;
@@ -197,22 +212,29 @@ struct DemuraParserManagerContext {
     if (order_index < panel_id_order.size()) {
       panel_id_order.erase(panel_id_order.begin() + order_index);
     }
-    if (panel_id_ref_counts.empty() || set_panel_ids(GetPanelIdsLocked())) {
+    if (panel_id_ref_counts.empty()) {
       return true;
     }
 
-    panel_id_ref_counts[panel_id] = 1;
-    if (order_index > panel_id_order.size()) {
-      order_index = panel_id_order.size();
+    if (set_panel_ids(GetPanelIdsLocked())) {
+      parser_state_dirty = false;
+      return true;
     }
-    panel_id_order.insert(panel_id_order.begin() + order_index, panel_id);
+
+    parser_state_dirty = true;
     return false;
+  }
+
+  bool Empty() const {
+    std::lock_guard<std::mutex> lock(mutex);
+    return panel_id_ref_counts.empty();
   }
 
   void Reset() {
     std::lock_guard<std::mutex> lock(mutex);
     panel_id_ref_counts.clear();
     panel_id_order.clear();
+    parser_state_dirty = false;
     parser_manager.reset();
   }
 
@@ -281,6 +303,7 @@ class DisplayBase : public DisplayInterface, public CompManagerEventHandler {
   virtual ~DisplayBase();
   virtual DisplayError Init();
   virtual DisplayError Deinit();
+  bool IsInitialized() const { return init_done_; }
   virtual DisplayError Prepare(LayerStack *layer_stack);
   virtual DisplayError PrePrepare(LayerStack *layer_stack);
   virtual DisplayError CommitOrPrepare(LayerStack *layer_stack);
@@ -601,6 +624,7 @@ class DisplayBase : public DisplayInterface, public CompManagerEventHandler {
 
   DisplayMutex disp_mutex_;
   std::thread commit_thread_;
+  bool init_done_ = false;
   DisplayId display_id_info_ = {};
   int32_t display_id_ = -1;
   SDMDisplayType display_type_;

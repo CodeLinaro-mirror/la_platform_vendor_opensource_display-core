@@ -158,7 +158,7 @@ class DisplayPluggable : public DisplayBase, HWEventHandler, DppsPropIntf {
   DisplayError SetParserManagerPanelIds(const std::vector<uint64_t> &panel_ids);
   DisplayError SetupDemura();
   DisplayError SetupDemuraT0();
-  void CleanupDemuraSetup();
+  DisplayError CleanupDemuraSetup();
   int SetDemuraIntfStatus(bool enable, int current_idx = kDemuraDefaultIdx);
   DisplayError SetDisplayStateForDemuraTn(DisplayState state);
   DisplayError SetupCorrectionLayer();
