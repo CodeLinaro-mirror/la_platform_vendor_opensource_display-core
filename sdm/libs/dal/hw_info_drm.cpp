@@ -1079,6 +1079,23 @@ DisplayError HWInfoDRM::GetDisplaysStatus(HWDisplaysInfo *hw_displays_info) {
     hw_info.connector_id = iter.first;
     hw_info.panel_name = iter.second.panel_name;
 
+    const bool demura_connector =
+        iter.second.type == DRM_MODE_CONNECTOR_DSI ||
+        iter.second.type == DRM_MODE_CONNECTOR_eDP ||
+        iter.second.type == DRM_MODE_CONNECTOR_DisplayPort;
+    if (demura_connector && !iter.second.modes.empty()) {
+      uint32_t mode_index = 0;
+      for (uint32_t index = 0; index < iter.second.modes.size(); index++) {
+        if (iter.second.modes[index].mode.type & DRM_MODE_TYPE_PREFERRED) {
+          mode_index = index;
+          break;
+        }
+      }
+      hw_info.lm_mask = iter.second.modes[mode_index].lm_mask;
+      DLOGI("DPU%u connector %u preferred LM mask 0x%x", core_id_, iter.first,
+            hw_info.lm_mask);
+    }
+
     if (iter.second.type == DRM_MODE_CONNECTOR_VIRTUAL) {
       if (!max_cwb_) {
         auto &conn_mode = iter.second.modes[0];

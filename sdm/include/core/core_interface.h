@@ -127,6 +127,8 @@ struct HWDisplayInfo {
   uint64_t panel_id = 0;                       //!< Stable panel/calibration identity when available.
   uint32_t connector_id = 0;                  //!< Local DRM connector ID; not a cross-DPU identity.
   std::string panel_name;                      //!< Stable connector/panel name used for pairing.
+  uint32_t lm_mask = 0;                        //!< Layer mixer mask local to this DPU; bit N maps
+                                               //!< to the local DemuraN instance.
 };
 
 /*! @brief Information on all displays as a map with display_id as key.

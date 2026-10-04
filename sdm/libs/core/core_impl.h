@@ -43,6 +43,7 @@
 #include <utils/multi_core_instantiator.h>
 
 #include <memory>
+#include <map>
 #include <vector>
 #include <utility>
 #include <thread>
@@ -139,6 +140,9 @@ class CoreImpl : public CoreInterface {
   UtilsFactoryIntf *sdm_utils_factory_intf_ = NULL;
   SocketHandler *socket_handler_ = NULL;
   HWDisplaysInfo hw_displays_info_ = {};
+  // Keyed by the encoded per-DPU display ID. A merged display may have a
+  // different local LM/Demura mask on each DPU.
+  std::map<uint32_t, uint32_t> demura_lm_masks_;
   std::shared_ptr<IPCIntf> ipc_intf_ = nullptr;
   CoreIPCVmCallbackImpl* vm_cb_intf_ = nullptr;
   std::shared_ptr<DemuraParserManagerIntf> pm_intf_ = nullptr;

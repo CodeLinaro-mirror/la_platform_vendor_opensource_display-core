@@ -1336,8 +1336,13 @@ DisplayError DisplayPluggable::HandleDemuraLayer(LayerStack *layer_stack) {
     return kErrorParameters;
   }
   std::vector<Layer *> &layers = layer_stack->layers;
-  if (comp_manager_->GetDemuraStatus() && comp_manager_->GetDemuraStatusForDisplay(display_id_) &&
-      demura_layer_[0].input_buffer.planes[0].fd > 0) {
+  bool demura_status = comp_manager_->GetDemuraStatus();
+  bool display_demura_status = comp_manager_->GetDemuraStatusForDisplay(display_id_);
+  int demura_fd = demura_layer_.empty() ? -1 : demura_layer_[0].input_buffer.planes[0].fd;
+  DLOGI("DEMURA_LAYER display %d-%d intended %d global %d display %d layers %zu fd %d target %d",
+        display_id_, display_type_, demura_intended_, demura_status, display_demura_status,
+        demura_layer_.size(), demura_fd, disp_layer_stack_->stack_info.demura_target_index);
+  if (demura_status && display_demura_status && demura_fd > 0) {
     if (disp_layer_stack_->stack_info.demura_target_index == -1) {
       // If demura layer added for first time, do not skip validate
       needs_validate_ = true;
@@ -1353,6 +1358,9 @@ DisplayError DisplayPluggable::HandleDemuraLayer(LayerStack *layer_stack) {
     // Demura was present last frame but is now disabled
     needs_validate_ = true;
     disp_layer_stack_->stack_info.demura_present = false;
+    DLOGW("DEMURA_LAYER removed display %d-%d intended %d global %d display %d layers %zu fd %d",
+          display_id_, display_type_, demura_intended_, demura_status, display_demura_status,
+          demura_layer_.size(), demura_fd);
     DLOGD_IF(kTagDisplay, "Demura layer to be removed on display %d-%d in this frame",
              display_id_, display_type_);
   }
@@ -2552,11 +2560,16 @@ DisplayError DisplayPluggable::SetupDemuraLayer() {
     DLOGE("Failed to get BufferInfo, error = %d", ret);
     return kErrorResources;
   }
+  DLOGI("DEMURA_LAYER setup display %d-%d surfaces %zu", display_id_, display_type_,
+        corrdata->surfaces.size());
   demura_layer_.clear();  // This will clear the old demura layers
 
   for (int buf_idx = 0; buf_idx < corrdata->surfaces.size(); buf_idx++) {
-    if (!corrdata->valid[buf_idx])
+    if (!corrdata->valid[buf_idx]) {
+      DLOGI("DEMURA_LAYER surface %d invalid display %d-%d", buf_idx, display_id_,
+            display_type_);
       continue;
+    }
     Layer demura_layer = {};
 #ifndef TRUSTED_VM
     demura_layer.input_buffer.buffer_id = corrdata->surfaces[buf_idx].alloc_buffer_info.id;
@@ -2593,7 +2606,14 @@ DisplayError DisplayPluggable::SetupDemuraLayer() {
     LogI(kTagNone, "Demura dst: ", demura_layer.dst_rect);
     demura_layer.buffer_map = std::make_shared<LayerBufferMap>();
     demura_layer_.push_back(demura_layer);
+    DLOGI("DEMURA_LAYER surface %d valid display %d-%d fd %d size %u stride %u format 0x%x %ux%u",
+          buf_idx, display_id_, display_type_, demura_layer.input_buffer.planes[0].fd,
+          demura_layer.input_buffer.size, demura_layer.input_buffer.planes[0].stride,
+          demura_layer.input_buffer.format, demura_layer.input_buffer.width,
+          demura_layer.input_buffer.height);
   }
+  DLOGI("DEMURA_LAYER setup complete display %d-%d layers %zu", display_id_, display_type_,
+        demura_layer_.size());
   return kErrorNone;
 }
 

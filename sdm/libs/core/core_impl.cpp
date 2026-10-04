@@ -473,12 +473,21 @@ DisplayError CoreImpl::GetFirstDisplayInterfaceType(HWDisplayInterfaceInfo *hw_d
 
 DisplayError CoreImpl::GetDisplaysStatus(HWDisplaysInfo *hw_displays_info) {
   hw_displays_info->clear();
+  demura_lm_masks_.clear();
   // Needed for error-checking in CreateDisplay(int32_t display_id, ...) and getting display-type.
   for (auto hw_info = hw_info_intf_.Begin(); hw_info != hw_info_intf_.End(); hw_info++) {
     HWDisplaysInfo display_infos;
     DisplayError error = hw_info->second->GetDisplaysStatus(&display_infos);
     if (error)
       return error;
+    for (const auto &display_info : display_infos) {
+      if (display_info.first >= 0 && display_info.second.lm_mask) {
+        demura_lm_masks_[static_cast<uint32_t>(display_info.first)] =
+            display_info.second.lm_mask;
+        DLOGI("DPU%u display %u has local LM mask 0x%x", hw_info->first,
+              static_cast<uint32_t>(display_info.first), display_info.second.lm_mask);
+      }
+    }
     hw_displays_info->insert(display_infos.begin(), display_infos.end());
   }
 
@@ -821,8 +830,54 @@ DisplayError CoreImpl::ReserveDemuraResources(MultiDpuDemuraMap required_demura_
       // DPU only; two separate DPU entries with count one must be reserved as
       // two single-LM requests instead of being collapsed into dual-LM.
       int8_t preferred_rect = -1;
+      const uint32_t connector_id = DisplayId::GetConnId(req.first, core_id);
+      const uint32_t core_display_id = DisplayId(core_id, connector_id).GetDisplayId();
       if (req_cnt == 1) {
-        preferred_rect = is_primary ? 0 : 1;
+        // A merged display can span multiple DPUs, and each DPU has its own local
+        // Demura numbering. Use the mask captured from this DPU's connector instead
+        // of reading a role-based or merged-display value.
+        int32_t demura_index = -1;
+        DisplayError demura_index_error = kErrorCriticalResource;
+        const bool valid_core = core_id < hw_resource_.size();
+        const auto lm_mask = demura_lm_masks_.find(core_display_id);
+        const uint32_t local_lm_mask =
+            lm_mask != demura_lm_masks_.end() ? lm_mask->second : 0;
+        if (valid_core && lm_mask != demura_lm_masks_.end()) {
+          for (uint32_t index = 0; index < hw_resource_[core_id].demura_count; index++) {
+            if (local_lm_mask & (1U << index)) {
+              demura_index = static_cast<int32_t>(index);
+              break;
+            }
+          }
+          demura_index_error = demura_index >= 0 ? kErrorNone : kErrorDriverData;
+        }
+        if (demura_index_error == kErrorNone &&
+            (demura_index < 0 || static_cast<uint32_t>(demura_index) >=
+                                      hw_resource_[core_id].demura_count)) {
+          DLOGE("DPU %u has invalid local Demura%d (LM mask = 0x%x, count = %u) for connector %u",
+                core_id, demura_index, local_lm_mask, hw_resource_[core_id].demura_count,
+                connector_id);
+          demura_index_error = kErrorDriverData;
+        }
+        if (demura_index_error != kErrorNone || demura_index < 0) {
+          DLOGE("Unable to resolve local Demura instance for display %u DPU %u connector %u, "
+                "error = %d; refusing role-based rect fallback", req.first, core_id,
+                connector_id, demura_index_error);
+          if (is_primary) {
+            comp_mgr_.FreeDemuraFetchResources(req.first);
+            rollback_reservations();
+            return demura_index_error;
+          }
+          skip_display = true;
+          break;
+        }
+
+        // Demura0/2/... use the real DMA pipe (rect0); Demura1/3/... use the
+        // virtual DMA pipe (rect1). The index is local to this DPU, so a
+        // second DPU's Demura0 must still select rect0.
+        preferred_rect = static_cast<int8_t>(demura_index & 1);
+        DLOGI("Display %u DPU %u connector %u uses local Demura%d, requesting rect %d", req.first,
+              core_id, connector_id, demura_index, preferred_rect);
       } else if (req_cnt != 2) {
         DLOGE("Invalid Demura requirement count %u for display %u DPU %u", req_cnt, req.first,
               core_id);
@@ -835,18 +890,9 @@ DisplayError CoreImpl::ReserveDemuraResources(MultiDpuDemuraMap required_demura_
         break;
       }
 
-      const uint32_t connector_id = DisplayId::GetConnId(req.first, core_id);
-      const uint32_t core_display_id = DisplayId(core_id, connector_id).GetDisplayId();
       DLOGI("[%u] DPU%u needs Demura resources %u, reserving display ID %u rect %d", req.first,
             core_id, req_cnt, core_display_id, preferred_rect);
       err = comp_mgr_.ReserveDemuraFetchResources(core_display_id, preferred_rect);
-      if (err != kErrorNone && !is_primary && req_cnt == 1 && preferred_rect == 1) {
-        // Rect 1 is the legacy preference for a non-primary display. Retry the
-        // same DPU on rect 0 without changing the single-LM topology.
-        DLOGW("Retrying non-primary Demura reservation for display %u DPU %u on rect 0",
-              req.first, core_id);
-        err = comp_mgr_.ReserveDemuraFetchResources(core_display_id, 0);
-      }
       if (err != kErrorNone) {
         if (is_primary) {
           DLOGE("Failed to reserve primary Demura resources for display %u DPU %u error = %d",
