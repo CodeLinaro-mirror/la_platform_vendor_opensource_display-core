@@ -241,10 +241,6 @@ static void SetRect(DRMRect &source, drm_clip_rect *target) {
 }
 
 static void PopulateReflect(drmModePropertyRes *prop) {
-  if (REFLECT_X) {
-    return;
-  }
-
   if (!drm_property_type_is(prop, DRM_MODE_PROP_BITMASK)) {
     return;
   }
