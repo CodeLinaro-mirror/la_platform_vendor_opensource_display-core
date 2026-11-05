@@ -42,6 +42,8 @@
 #include <private/spr_intf.h>
 #include <vector>
 
+#define kMaxLayerCount 64
+
 namespace sdm {
 
 class Strategy {

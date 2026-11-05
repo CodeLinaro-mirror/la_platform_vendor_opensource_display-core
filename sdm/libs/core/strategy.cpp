@@ -134,6 +134,11 @@ DisplayError Strategy::GetNextStrategy() {
     return kErrorNotSupported;
   }
 
+  if (disp_layer_stack_->stack_info.app_layer_count > kMaxLayerCount) {
+    DLOGE("SDM not supports over 64 layers");
+    return kErrorNotSupported;
+  }
+
   if (extn_start_success_) {
     return strategy_intf_->GetNextStrategy();
   }

@@ -546,7 +546,7 @@ public:
  protected:
   static uint32_t throttling_refresh_rate_;
   // Maximum number of layers supported by display manager.
-  static const uint32_t kMaxLayerCount = 32;
+  static const uint32_t kMaxLayerCount = 64;
   static bool mmrm_restricted_;
   SDMDisplay(CoreInterface *core_intf, BufferAllocator *buffer_allocator,
              SDMCompositorCallbacks *callbacks, SDMDisplayEventHandler *event_handler,
