@@ -842,22 +842,23 @@ DisplayError CoreImpl::ReserveDemuraResources(MultiDpuDemuraMap required_demura_
         const auto lm_mask = demura_lm_masks_.find(core_display_id);
         const uint32_t local_lm_mask =
             lm_mask != demura_lm_masks_.end() ? lm_mask->second : 0;
-        if (valid_core && lm_mask != demura_lm_masks_.end()) {
-          for (uint32_t index = 0; index < hw_resource_[core_id].demura_count; index++) {
-            if (local_lm_mask & (1U << index)) {
+        if (valid_core && hw_resource_[core_id].demura_count && local_lm_mask &&
+            !(local_lm_mask & (local_lm_mask - 1))) {
+          // The exposed count is not the highest physical index: LM0 + LM2
+          // exposes two Demura blocks, but LM2 still selects Demura2.
+          uint32_t supported_instances = 0;
+          for (const auto &pipe : hw_resource_[core_id].hw_pipes) {
+            if (pipe.demura_block_capability > 0) {
+              supported_instances |= static_cast<uint32_t>(pipe.demura_block_capability);
+            }
+          }
+          for (uint32_t index = 0; index < 32; index++) {
+            if (local_lm_mask & supported_instances & (1U << index)) {
               demura_index = static_cast<int32_t>(index);
               break;
             }
           }
           demura_index_error = demura_index >= 0 ? kErrorNone : kErrorDriverData;
-        }
-        if (demura_index_error == kErrorNone &&
-            (demura_index < 0 || static_cast<uint32_t>(demura_index) >=
-                                      hw_resource_[core_id].demura_count)) {
-          DLOGE("DPU %u has invalid local Demura%d (LM mask = 0x%x, count = %u) for connector %u",
-                core_id, demura_index, local_lm_mask, hw_resource_[core_id].demura_count,
-                connector_id);
-          demura_index_error = kErrorDriverData;
         }
         if (demura_index_error != kErrorNone || demura_index < 0) {
           DLOGE("Unable to resolve local Demura instance for display %u DPU %u connector %u, "
@@ -917,7 +918,7 @@ DisplayError CoreImpl::ReserveDemuraResources(MultiDpuDemuraMap required_demura_
 
   demura_display_ids_.insert(demura_display_ids_.end(), newly_reserved_display_ids.begin(),
                              newly_reserved_display_ids.end());
-  return err;
+  return kErrorNone;
 }
 
 DisplayError CoreImpl::ReserveDemuraPipeResources() {

@@ -288,6 +288,7 @@ DisplayError HWInfoDRM::GetHWResourceInfo(HWResourceInfo *hw_resource) {
 
   GetSystemInfo(hw_resource);
   GetHWPlanesInfo(hw_resource);
+  MapDisplayToCrtc(hw_resource);
   GetWBInfo(hw_resource);
 
   int value = 0;
@@ -647,6 +648,40 @@ void HWInfoDRM::GetHWPlanesInfo(HWResourceInfo *hw_resource) {
 
 void HWInfoDRM::MapPlaneToConnector(HWResourceInfo *hw_resource) {
   drm_mgr_intf_->MapPlaneToConnector(&hw_resource->plane_to_connector);
+}
+
+void HWInfoDRM::MapDisplayToCrtc(HWResourceInfo *hw_resource) {
+  hw_resource->display_to_crtc_mask.clear();
+  DRMMaster *drm_master = nullptr;
+  DRMMaster::GetInstance(&drm_master, core_id_);
+  if (!drm_master) return;
+  int fd = -1;
+  drm_master->GetHandle(&fd);
+  std::unique_ptr<drmModeRes, decltype(&drmModeFreeResources)> resources(
+      drmModeGetResources(fd), drmModeFreeResources);
+  if (!resources || resources->count_crtcs <= 0 || resources->count_crtcs > 32) return;
+  const uint32_t valid_crtcs = UINT32_MAX >> (32 - resources->count_crtcs);
+  for (int i = 0; i < resources->count_connectors; ++i) {
+    std::unique_ptr<drmModeConnector, decltype(&drmModeFreeConnector)> connector(
+        drmModeGetConnector(fd, resources->connectors[i]), drmModeFreeConnector);
+    if (!connector || !connector->count_encoders) continue;
+    uint32_t crtc_mask = 0;
+    bool complete = true;
+    for (int j = 0; j < connector->count_encoders; ++j) {
+      std::unique_ptr<drmModeEncoder, decltype(&drmModeFreeEncoder)> encoder(
+          drmModeGetEncoder(fd, connector->encoders[j]), drmModeFreeEncoder);
+      if (!encoder) {
+        complete = false;
+        break;
+      }
+      crtc_mask |= encoder->possible_crtcs;
+    }
+    if (!complete || !(crtc_mask &= valid_crtcs)) continue;
+    const uint32_t display_id = DisplayId(core_id_, connector->connector_id).GetDisplayId();
+    hw_resource->display_to_crtc_mask[display_id] = crtc_mask;
+    DLOGI("DPU%u connector %u possible CRTC mask 0x%x", core_id_, connector->connector_id,
+          crtc_mask);
+  }
 }
 
 void HWInfoDRM::GetInitialDemuraInfo(HWResourceInfo *hw_resource) {

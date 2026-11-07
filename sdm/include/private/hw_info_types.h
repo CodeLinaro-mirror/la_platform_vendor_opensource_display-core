@@ -485,6 +485,8 @@ struct HWResourceInfo {
   bool has_cesta = false;
   uint32_t hw_ai_scaler_count = 0;
   uint32_t mixer_count = 0;
+  // Core-local display IDs to possible CRTC index masks, not physical LM masks.
+  std::map<uint32_t, uint32_t> display_to_crtc_mask = {};
 };
 
 struct HWSplitInfo {
