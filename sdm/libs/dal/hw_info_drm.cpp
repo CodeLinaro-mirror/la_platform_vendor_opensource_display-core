@@ -101,17 +101,6 @@ using std::to_string;
 
 namespace sdm {
 
-static uint64_t GetPanelIdOverride(const char *low_property, const char *high_property) {
-  int panel_id_word = 0;
-  uint64_t panel_id = 0;
-
-  Debug::Get()->GetProperty(low_property, &panel_id_word);
-  panel_id = static_cast<uint32_t>(panel_id_word);
-  panel_id_word = 0;
-  Debug::Get()->GetProperty(high_property, &panel_id_word);
-  return panel_id | (static_cast<uint64_t>(static_cast<uint32_t>(panel_id_word)) << 32);
-}
-
 static HWQseedStepVersion GetQseedStepVersion(sde_drm::QSEEDStepVersion drm_version) {
   HWQseedStepVersion sdm_version;
   switch (drm_version) {
@@ -1252,16 +1241,13 @@ DisplayError HWInfoDRM::GetRequiredDemuraFetchResourceCount(
     required_demura_fetch_cnt->clear();
     drm_mgr_intf_->GetRequiredDemuraFetchResourceCount(required_demura_fetch_cnt);
 
-    // Filter out displays that don't have a hardware or role-based panel ID.
-    const uint64_t primary_panel_override =
-        GetPanelIdOverride(DEMURA_PRIMARY_PANEL_OVERRIDE_LOW, DEMURA_PRIMARY_PANEL_OVERRIDE_HIGH);
-    const uint64_t secondary_panel_override =
-        GetPanelIdOverride(DEMURA_SECONDARY_PANEL_OVERRIDE_LOW, DEMURA_SECONDARY_PANEL_OVERRIDE_HIGH);
+    // Use the same enumerated role as Core reservation and display setup.
     for (auto it = required_demura_fetch_cnt->begin(); it != required_demura_fetch_cnt->end();) {
       sde_drm::DRMConnectorInfo info;
       drm_mgr_intf_->GetConnectorInfo(it->first, &info);
       const uint64_t role_panel_override =
-          info.is_primary ? primary_panel_override : secondary_panel_override;
+          HWInfoInterface::GetDemuraPanelIdOverride(
+              DisplayId(core_id_, it->first).GetDisplayId(), info.is_primary);
       if (!info.panel_id && !role_panel_override) {
         DLOGI("Removing connector %u from demura list: no panel id or panel override", it->first);
         it = required_demura_fetch_cnt->erase(it);

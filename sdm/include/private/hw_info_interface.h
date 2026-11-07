@@ -45,11 +45,20 @@
 
 namespace sdm {
 
+struct DemuraDisplayConfig {
+  uint64_t panel_id_override = 0;
+  int disable_demura = 0;
+  int disable_spr = 0;
+};
+
 class HWInfoInterface {
  public:
   static DisplayError Create(sdm::MultiCoreInstance<uint32_t, HWInfoInterface *> *intfs,
                              std::bitset<8> core_ids);
   static DisplayError Destroy(sdm::MultiCoreInstance<uint32_t, HWInfoInterface *> &intfs);
+  static void UpdateDemuraDisplayRoles(const HWDisplaysInfo &hw_displays_info);
+  static uint64_t GetDemuraPanelIdOverride(uint32_t display_id, bool is_primary);
+  static DemuraDisplayConfig GetDemuraDisplayConfig(uint32_t display_id, bool is_primary);
   virtual DisplayError Init() = 0;
   virtual DisplayError GetHWResourceInfo(HWResourceInfo *hw_resource) = 0;
   virtual DisplayError GetFirstDisplayInterfaceType(HWDisplayInterfaceInfo *hw_disp_info) = 0;

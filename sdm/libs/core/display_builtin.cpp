@@ -762,15 +762,10 @@ DisplayError DisplayBuiltIn::colorSamplingOff() {
 DisplayError DisplayBuiltIn::SetupSPR() {
   int spr_prop_value = 0;
   int spr_bypass_prop_value = 0;
-  int spr_disable_value = 0;
+  const int spr_disable_value = HWInfoInterface::GetDemuraDisplayConfig(
+      display_id_, IsPrimaryDisplay()).disable_spr;
   Debug::GetProperty(ENABLE_SPR, &spr_prop_value);
   Debug::GetProperty(ENABLE_SPR_BYPASS, &spr_bypass_prop_value);
-
-  if (IsPrimaryDisplay()) {
-    Debug::Get()->GetProperty(DISABLE_SPR_PRIMARY, &spr_disable_value);
-  } else {
-    Debug::Get()->GetProperty(DISABLE_SPR_SECONDARY, &spr_disable_value);
-  }
 
   if (spr_prop_value && !spr_disable_value) {
     SPRInputConfig spr_cfg;
@@ -1152,8 +1147,11 @@ DisplayError DisplayBuiltIn::SetupABC() {
 
 DisplayError DisplayBuiltIn::SetupDemuraT0AndTn() {
   DisplayError error = kErrorNone;
-  int ret = 0, value = 0;
+  int ret = 0;
   bool is_primary = IsPrimaryDisplay();
+  const auto config = HWInfoInterface::GetDemuraDisplayConfig(
+      display_id_, is_primary);
+  const int value = config.disable_demura;
   auto fail_setup = [this](DisplayError setup_error) {
     RemovePanelIdFromParserManager();
     // Core reserves Demura pipes before display objects are created. Release the
@@ -1172,12 +1170,6 @@ DisplayError DisplayBuiltIn::SetupDemuraT0AndTn() {
   // compatible pipe was available.
   demura_resources_reserved_ = true;
 
-  if (is_primary) {
-    Debug::Get()->GetProperty(DISABLE_DEMURA_PRIMARY, &value);
-  } else {
-    Debug::Get()->GetProperty(DISABLE_DEMURA_SECONDARY, &value);
-  }
-
   if (value > 0) {
     if (demura_resources_reserved_) {
       comp_manager_->FreeDemuraFetchResources(display_id_);
@@ -1191,7 +1183,7 @@ DisplayError DisplayBuiltIn::SetupDemuraT0AndTn() {
 
   const uint32_t connector_id = display_id_info_.GetConnId(primary_core_id_);
   uint64_t connector_panel_id = 0;
-  const uint64_t panel_override = GetDemuraRolePanelIdOverride(is_primary);
+  const uint64_t panel_override = config.panel_id_override;
   PanelFeaturePropertyInfo info;
   info.prop_ptr = reinterpret_cast<uint64_t>(&connector_panel_id);
   info.prop_id = kPanelFeatureDemuraPanelId;
@@ -1211,7 +1203,7 @@ DisplayError DisplayBuiltIn::SetupDemuraT0AndTn() {
     return fail_setup(kErrorUndefined);
   }
   DLOGI("Demura panel id for %s display DPU%u connector %u: 0x%" PRIx64
-        " (connector property 0x%" PRIx64 ", role override 0x%" PRIx64 ")",
+        " (connector property 0x%" PRIx64 ", resolved override 0x%" PRIx64 ")",
         is_primary ? "primary" : "non-primary", primary_core_id_, connector_id, panel_id_,
         connector_panel_id, panel_override);
 

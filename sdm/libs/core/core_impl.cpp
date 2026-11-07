@@ -154,7 +154,10 @@ DisplayError CoreImpl::Init() {
   }
 
   // Populate hw_displays_info_ once.
-  GetDisplaysStatus(&hw_displays_info_);
+  {
+    HWDisplaysInfo displays;
+    GetDisplaysStatus(&displays);
+  }
 
   // To-Do: Find primary card id, needed by GetFirstDisplayOnterfaceType
 
@@ -594,6 +597,7 @@ DisplayError CoreImpl::GetDisplaysStatus(HWDisplaysInfo *hw_displays_info) {
     std::swap((*hw_displays_info)[first_key], (*hw_displays_info)[primary_key]);
   }
 
+  HWInfoInterface::UpdateDemuraDisplayRoles(*hw_displays_info);
   return kErrorNone;
 }
 
@@ -689,8 +693,6 @@ DisplayError CoreImpl::ReserveABCResources(std::map<uint32_t, uint8_t> required_
 
 DisplayError CoreImpl::ReserveDemuraResources(MultiDpuDemuraMap required_demura_fetch_cnt) {
   DisplayError err = kErrorNone;
-  int primary_off = 0;
-  int secondary_off = 0;
   std::vector<uint32_t> newly_reserved_display_ids;
 
   auto rollback_reservations = [this, &newly_reserved_display_ids]() {
@@ -700,9 +702,6 @@ DisplayError CoreImpl::ReserveDemuraResources(MultiDpuDemuraMap required_demura_
     newly_reserved_display_ids.clear();
   };
 
-  Debug::Get()->GetProperty(DISABLE_DEMURA_PRIMARY, &primary_off);
-  Debug::Get()->GetProperty(DISABLE_DEMURA_SECONDARY, &secondary_off);
-
   for (auto r = required_demura_fetch_cnt.begin(); r != required_demura_fetch_cnt.end();) {
     auto display_info = hw_displays_info_.find(r->first);
     if (display_info == hw_displays_info_.end()) {
@@ -711,12 +710,10 @@ DisplayError CoreImpl::ReserveDemuraResources(MultiDpuDemuraMap required_demura_
       continue;
     }
     const HWDisplayInfo &info = display_info->second;
-    DLOGI("[%d] is_primary = %d, p_off = %d, s_off = %d", r->first, info.is_primary, primary_off,
-          secondary_off);
-    if (info.is_primary && primary_off) {
-      r = required_demura_fetch_cnt.erase(r);
-      continue;
-    } else if (!info.is_primary && secondary_off) {
+    const auto config = HWInfoInterface::GetDemuraDisplayConfig(info.display_id, info.is_primary);
+    DLOGI("[%u] panel = %s, is_primary = %d, demura_off = %d", r->first, info.panel_name.c_str(),
+          info.is_primary, config.disable_demura);
+    if (config.disable_demura) {
       r = required_demura_fetch_cnt.erase(r);
       continue;
     }

@@ -377,15 +377,10 @@ DisplayError DisplayPluggable::SetupSPR() {
 
   int spr_prop_value = 0;
   int spr_bypass_prop_value = 0;
-  int spr_disable_value = 0;
+  const int spr_disable_value = HWInfoInterface::GetDemuraDisplayConfig(
+      display_id_, IsPrimaryDisplay()).disable_spr;
   Debug::GetProperty(ENABLE_SPR, &spr_prop_value);
   Debug::GetProperty(ENABLE_SPR_BYPASS, &spr_bypass_prop_value);
-
-  if (IsPrimaryDisplay()) {
-    Debug::Get()->GetProperty(DISABLE_SPR_PRIMARY, &spr_disable_value);
-  } else {
-    Debug::Get()->GetProperty(DISABLE_SPR_SECONDARY, &spr_disable_value);
-  }
 
   if (spr_prop_value && !spr_disable_value) {
     SPRInputConfig spr_cfg;
@@ -2224,13 +2219,10 @@ DisplayError DisplayPluggable::SetupDemuraT0() {
     return fail_setup(kErrorNone);
   }
 
-  int value = 0;
   bool is_primary = IsPrimaryDisplay();
-  if (is_primary) {
-    Debug::Get()->GetProperty(DISABLE_DEMURA_PRIMARY, &value);
-  } else {
-    Debug::Get()->GetProperty(DISABLE_DEMURA_SECONDARY, &value);
-  }
+  const auto config = HWInfoInterface::GetDemuraDisplayConfig(
+      display_id_, is_primary);
+  const int value = config.disable_demura;
   if (value > 0) {
     DLOGI("DemuraT0 %s pluggable setup disabled by property",
           is_primary ? "primary" : "non-primary");
@@ -2242,7 +2234,7 @@ DisplayError DisplayPluggable::SetupDemuraT0() {
   uint64_t panel_id = 0;
   uint64_t connector_panel_id = 0;
   const uint32_t connector_id = display_id_info_.GetConnId(primary_core_id_);
-  const uint64_t panel_override = GetDemuraRolePanelIdOverride(is_primary);
+  const uint64_t panel_override = config.panel_id_override;
   const uint32_t core_id_map = display_id_info_.GetCoreIdMap();
   for (uint32_t core_id = 0; core_id < 32; core_id++) {
     if (!(core_id_map & (1U << core_id))) {
@@ -2282,7 +2274,7 @@ DisplayError DisplayPluggable::SetupDemuraT0() {
   }
 
   DLOGI("Demura panel id for %s pluggable display DPU%u connector %u: 0x%" PRIx64
-        " (connector property 0x%" PRIx64 ", role override 0x%" PRIx64 ")",
+        " (connector property 0x%" PRIx64 ", resolved override 0x%" PRIx64 ")",
         is_primary ? "primary" : "non-primary", primary_core_id_, connector_id, panel_id,
         connector_panel_id, panel_override);
   panel_id_ = panel_id;
