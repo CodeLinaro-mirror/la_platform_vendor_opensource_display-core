@@ -415,7 +415,6 @@ public:
                                                     uint32_t *out_data_size,
                                                     uint8_t *out_data);
   virtual DisplayError SetBLScale(uint32_t level) { return kErrorNotSupported; }
-  virtual void PostPowerMode();
   virtual SDMPowerMode GetPendingPowerMode() { return pending_power_mode_; }
   virtual void SetPendingPowerMode(SDMPowerMode mode) {
     pending_power_mode_ = mode;
@@ -423,6 +422,8 @@ public:
   virtual void ClearPendingPowerMode() {
     pending_power_mode_ = current_power_mode_;
   }
+  virtual bool GetPendingPowerModeValid() { return pending_power_mode_valid_; }
+  virtual void SetPendingPowerModeValid(bool valid) { pending_power_mode_valid_ = valid; }
   virtual void NotifyClientStatus(bool connected) {
     client_connected_ = connected;
   }
@@ -477,7 +478,7 @@ public:
   }
   virtual DisplayError RetrieveDemuraTnFiles() { return kErrorNotSupported; }
   virtual DisplayError SetDemuraState(int state, int demura_idx) { return kErrorNotSupported; }
-  virtual DisplayError SetSPRState(int state) { return kErrorNotSupported; }
+  virtual DisplayError SetDynamicSPRMode(int state) { return kErrorNotSupported; }
   virtual DisplayError SetDemuraConfig(int demura_idx) {
     return kErrorNotSupported;
   }
@@ -551,7 +552,16 @@ public:
   virtual DisplayError SetRgbHistObserverConfig(bool state, void *data) {
     return kErrorNotSupported;
   }
-  virtual DisplayError TurnOffColorFeature() { return kErrorNotSupported; }
+  virtual DisplayError SetPaHistCollection(bool enable) { return kErrorNotSupported; }
+  virtual DisplayError ProcessColorFeatureOps(DisplayColorOps ops, void *payload) {
+    return kErrorNotSupported;
+  }
+  DisplayError GetDisplayViewMode(SDMDisplayViewMode *view_mode);
+  virtual DisplayError PerformSelfRefresh();
+  DisplayError SetDisplayPoseLatchOffset(int64_t time_ns);
+  DisplayError SetSSRState(bool active, HWSSRType type) {
+    return display_intf_->SetSSRState(active, type);
+  }
 
  protected:
   static uint32_t throttling_refresh_rate_;
@@ -564,7 +574,7 @@ public:
 
   // DisplayEventHandler methods
   virtual DisplayError VSync(const DisplayEventVSync &vsync);
-  virtual DisplayError Refresh();
+  virtual DisplayError Refresh(RefreshType type);
   virtual DisplayError CECMessage(char *message);
   virtual DisplayError HistogramEvent(int source_fd, uint32_t blob_id);
   virtual DisplayError HandleEvent(DisplayEvent event);
@@ -654,7 +664,8 @@ public:
   std::map<LayerId, SDMLayerRequest> layer_requests_;
   // mapping 3d luts to layer id and handle id to retrieve info and pass to client
   std::map<LayerId, Lut3d *> display_luts_;
-  std::map<uint64_t, Lut3d> buffer_luts_;
+  std::map<LayerId, Lut3d> layer_luts_;
+  std::map<uint64_t, LayerId> layer_buffer_map_;
   bool flush_on_error_ = false;
   bool flush_ = false;
   SDMPowerMode current_power_mode_ = SDMPowerMode::POWER_MODE_OFF;
@@ -743,6 +754,8 @@ public:
   uint64_t scheduled_dynamic_dsi_clk_ = 0;
   int32_t rgba_split_support_ = 0;
   bool valid_commit_ = false;
+  bool IsFcmCwbActive() const { return fcm_ && fcm_->IsCwbActive(); }
+  bool pending_power_mode_valid_ = false;
 
  private:
   bool CanSkipSdmPrepare(uint32_t *num_types, uint32_t *num_requests);
@@ -756,6 +769,9 @@ public:
   DisplayError GetParentConfig(Config *config);
   bool NotifyIdleNow();
   bool NeedsSDMExtendedResolution();
+  void PopulateLayerLuts(Layer *layer);
+  void ClearLayerLuts();
+  void ClearLayerBufferMap(const LayerId &layer_id);
 
   DisplayClass display_class_;
   uint32_t geometry_changes_on_doze_suspend_ = GeometryChanges::kNone;
@@ -777,6 +793,8 @@ public:
   bool pending_privregions_update_ = false;
   FrameCaptureIntf *fcm_ = nullptr;
   bool composer_driven_hdcp_ = false;
+  bool disable_luts_overlay_support_ = false;
+  bool allow_seccam_concurrency_ = false;
 };
 
 inline DisplayError SDMDisplay::Perform(uint32_t operation, ...) {

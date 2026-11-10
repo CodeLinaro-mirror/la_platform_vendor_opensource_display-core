@@ -130,6 +130,12 @@ static HWQseedStepVersion GetQseedStepVersion(sde_drm::QSEEDStepVersion drm_vers
     case sde_drm::QSEEDStepVersion::V3LITE_V11:
       sdm_version = kQseed3litev11;
       break;
+    case sde_drm::QSEEDStepVersion::V3LITE_V11_7001:
+      sdm_version = kQseed3litev11_7001;
+      break;
+    case sde_drm::QSEEDStepVersion::V3LITE_V11_7002:
+      sdm_version = kQseed3litev11_7002;
+      break;
     default:
       sdm_version = kQseed3litev11;
       break;
@@ -422,6 +428,12 @@ void HWInfoDRM::GetSystemInfo(HWResourceInfo *hw_resource) {
     hw_resource->ddr_version = kDDRVersionNone;
   }
 
+  if (info.disp_commit_op == sde_drm::DisplayCommitOp::kHWIO) {
+    hw_resource->disp_commit_op = kDisplayCommitOpHWIO;
+  } else if (info.disp_commit_op == sde_drm::DisplayCommitOp::kHFI) {
+    hw_resource->disp_commit_op = kDisplayCommitOpHFI;
+  }
+
   for (int index = 0; index < kBwModeMax; index++) {
     if (index == kBwVFEOn) {
       hw_resource->dyn_bw_info.total_bw_limit[index] = info.max_bandwidth_low / kKiloUnit;
@@ -494,6 +506,8 @@ void HWInfoDRM::GetHWPlanesInfo(HWResourceInfo *hw_resource) {
   uint32_t virtual_pipe_count = 0;
   int disable_src_tonemap = 0;
   Debug::Get()->GetProperty(DISABLE_SRC_TONEMAP_PROP, &disable_src_tonemap);
+  int disable_ucsc_tonemap = 0;
+  Debug::Get()->GetProperty(DISABLE_UCSC_TONEMAP_PROP, &disable_ucsc_tonemap);
 
   MapPlaneToConnector(hw_resource);
   GetInitialDemuraInfo(hw_resource);
@@ -641,14 +655,14 @@ void HWInfoDRM::GetHWPlanesInfo(HWResourceInfo *hw_resource) {
           ucsc_block = kUcscUnmult;
           break;
         case DRMUcscBlockType::UCSC_IGC:
-          // don't set ucsc block if src tonemap feature is disabled using property
-          ucsc_block = !disable_src_tonemap ? kUcscIgc : ucsc_block;
+          // don't set ucsc block if src tonemap or ucsc tonemap feature is disabled using property
+          ucsc_block = (!disable_src_tonemap && !disable_ucsc_tonemap) ? kUcscIgc : ucsc_block;
           break;
         case DRMUcscBlockType::UCSC_CSC:
           ucsc_block = kUcscCsc;
           break;
         case DRMUcscBlockType::UCSC_GC:
-          ucsc_block = !disable_src_tonemap ? kUcscGc : ucsc_block;
+          ucsc_block = (!disable_src_tonemap && !disable_ucsc_tonemap) ? kUcscGc : ucsc_block;
           break;
         case DRMUcscBlockType::UCSC_ALPHA_DITHER:
           ucsc_block = kUcscAlphaDither;

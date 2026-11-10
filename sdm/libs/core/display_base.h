@@ -204,6 +204,7 @@ class DisplayBase : public DisplayInterface, public CompManagerEventHandler {
                                              CwbConfig &cwb_config);
   virtual DisplayError CaptureCwb(const LayerBuffer &output_buffer, const CwbConfig &config,
                                   const CWBClient &client);
+  virtual bool HasPendingCwbRequest();
   virtual DisplayError ReserveWBForDisplay(WbMapInfo *wb_info);
   virtual void ReleaseWBFromDisplay();
   virtual DisplayError PostHandleSecureEvent(SecureEvent secure_event) {
@@ -277,19 +278,19 @@ class DisplayBase : public DisplayInterface, public CompManagerEventHandler {
   virtual void EnableLlccDuringAodMode(LayerStack *layer_stack);
   virtual DisplayError UpdateTransferTime(uint32_t transfer_time) { return kErrorNotSupported; }
   virtual void NotifyCwbDone(int32_t status, const LayerBuffer& buffer);
-  virtual void Refresh();
+  virtual void Refresh(RefreshType type);
   virtual void OnCwbTeardown(bool sync_teardown);
   virtual DisplayError OnCwbValidation(const LayerBuffer &output_buffer, CwbConfig &cwb_config);
   virtual bool HandleCwbTeardown();
   virtual uint32_t GetAvailableMixerCount();
   virtual DisplayError SetDemuraState(int state, int demura_idx) { return kErrorNotSupported; }
-  virtual DisplayError SetSPRState(int state) { return kErrorNotSupported; }
+  virtual DisplayError SetDynamicSPRMode(int state) { return kErrorNotSupported; }
   virtual DisplayError SetDemuraConfig(int demura_idx) { return kErrorNotSupported; }
   virtual DisplayError SetABCState(bool state) { return kErrorNotSupported; }
   virtual DisplayError SetABCReconfig() { return kErrorNotSupported; }
   virtual DisplayError SetABCMode(const string &mode_name) { return kErrorNotSupported; }
   virtual DisplayError SetAIScalerMode(uint32_t mode_id) { return kErrorNotSupported; }
-  virtual void RefreshOnIdleTimeoutForCwb(bool is_cwb_requested);
+  virtual void RefreshOnIdleTimeoutForCwb(bool is_cwb_requested, RefreshType refresh_type);
   virtual void ResetDispLayerStack();
   virtual bool HasNoiseLayer();
   virtual bool HasConcurrentWriteback();
@@ -357,6 +358,11 @@ class DisplayBase : public DisplayInterface, public CompManagerEventHandler {
   }
   virtual bool IsLSRSupported();
   virtual DisplayError UpdateRgbHistogramRoi(const void *data) { return kErrorNotSupported; }
+  virtual DisplayError GetDisplayViewMode(SDMDisplayViewMode *view_mode) {
+    return kErrorNotSupported;
+  }
+  virtual DisplayError SetDisplayPoseLatchOffset(int64_t time_ns) { return kErrorNotSupported; }
+  virtual DisplayError SetSSRState(bool active, HWSSRType type = kSSR);
 
  protected:
   struct DisplayMutex {
@@ -493,6 +499,10 @@ class DisplayBase : public DisplayInterface, public CompManagerEventHandler {
   DispLayerStack disp_layer_stacks_[kDispStackCount];
   std::atomic<bool> clearstack_;
   uint8_t disp_stack_index_ = 0;
+  // Two-level deferred buffer_map destruction to prevent SMMU faults during
+  // batch commit sequences.  See PostCommit() for details.
+  std::vector<std::shared_ptr<LayerBufferMap>> pending_buffer_maps_;
+  std::vector<std::shared_ptr<LayerBufferMap>> prev_pending_buffer_maps_;
   bool needs_validate_ = true;  // maintains validation state between Prepare/Commit Cycle
   bool vsync_enable_ = false;
   uint32_t max_mixer_stages_ = 0;
@@ -597,7 +607,9 @@ class DisplayBase : public DisplayInterface, public CompManagerEventHandler {
   qrtc::QrtcFeatureFactIntf *qrtc_factory_ = nullptr;
   bool is_ssr_active_ = false;
   bool is_lsr_ssr_active_ = false;
+  bool ssr_end_in_progress_ = false;  // Set during SSR end power restore to defer vsync
   bool lsr_first_commit_ = true;
+  bool lsr_secure_state_ = false;
   // GPU reproj (seraph/GPU LSR path): cached active flag and init-commit counter.
   // SDM commits to DPU exactly kReprojSlotCount (2) times to register both
   // ping-pong output buffers.  After that, DCP drives buffer switching via IPCC.

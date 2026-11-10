@@ -322,6 +322,16 @@ DisplayError DisplayBuiltIn::Init() {
   disable_fbt_for_cwb_fallback_ = (value == 1);
   DLOGI("disable_fbt_for_cwb_fallback_: %d", disable_fbt_for_cwb_fallback_);
 
+  // FBT for CWB fallback and UBWC lossy format FBT are mutually exclusive since
+  // WriteBack cannot write-out lossy format. If lossy format FBT is enabled,
+  // force disable FBT for CWB fallback.
+  value = 0;
+  Debug::Get()->GetProperty(ENABLE_UBWC_LOSSY_FORMAT_FBT, &value);
+  if (value == 1) {
+    disable_fbt_for_cwb_fallback_ = true;
+    DLOGI("Lossy format FBT enabled; disabling FBT for CWB fallback (unsupported with lossy)");
+  }
+
   value = 0;
   Debug::Get()->GetProperty(ENABLE_HFI_PATH, &value);
   hfi_path_supported_ = (value > 0);
@@ -484,24 +494,6 @@ DisplayError DisplayBuiltIn::Init() {
         panel_id_ = *panel_id;
         DLOGI("panel_id 0x%" PRIX64, panel_id_);
         SetupDemuraT0AndTn();
-      }
-    }
-
-    int qrtc_prop = 0, qrtc_enable = 0;
-    Debug::Get()->GetProperty(ENABLE_QRTC, &qrtc_prop);
-    int disable_qrtc_prop = 0;
-    if (IsPrimaryDisplay()) {
-      Debug::Get()->GetProperty(DISABLE_QRTC_PRIMARY, &disable_qrtc_prop);
-    } else {
-      Debug::Get()->GetProperty(DISABLE_QRTC_SECONDARY, &disable_qrtc_prop);
-    }
-    qrtc_enable = qrtc_prop && (!disable_qrtc_prop);
-    if (qrtc_enable) {
-      error = SetupQrtc();
-      if (error != kErrorNone) {
-        DLOGE("Failed to setup Qrtc on display %d-%d, Error %d", display_id_, display_type_, error);
-        comp_manager_->FreeQrtcFetchResources(display_id_);
-        error = kErrorNone;
       }
     }
   } else {
@@ -700,8 +692,10 @@ DisplayError DisplayBuiltIn::Deinit() {
   }
 
   if (qrtc_) {
+    qrtc_->Deinit();
     qrtc_.reset();
     qrtc_ = nullptr;
+    qrtc_setup_completed_ = false;
     ReleaseWBFromDisplay();
   }
   return DisplayBase::Deinit();
@@ -999,10 +993,9 @@ DisplayError DisplayBuiltIn::colorSamplingOff() {
 }
 
 DisplayError DisplayBuiltIn::SetupSPR() {
-  int spr_prop_value = 0;
   int spr_bypass_prop_value = 0;
   int spr_disable_value = 0;
-  Debug::GetProperty(ENABLE_SPR, &spr_prop_value);
+  Debug::GetProperty(ENABLE_SPR, &spr_prop_value_);
 
   if (IsPrimaryDisplay()) {
     Debug::Get()->GetProperty(DISABLE_SPR_PRIMARY, &spr_disable_value);
@@ -1012,7 +1005,7 @@ DisplayError DisplayBuiltIn::SetupSPR() {
     Debug::GetProperty(ENABLE_SPR_BYPASS_SECONDARY, &spr_bypass_prop_value);
   }
 
-  if (spr_prop_value && !spr_disable_value) {
+  if (spr_prop_value_ && !spr_disable_value) {
     SPRInputConfig spr_cfg;
     spr_cfg.panel_name = std::string(client_ctx_.hw_panel_info.panel_name);
     spr_cfg.spr_bypassed = (spr_bypass_prop_value) ? true : false;
@@ -1374,7 +1367,7 @@ void DisplayBuiltIn::PreCommit(LayerStack *layer_stack) {
 
     dpu_core_mux_->SetAutoRefresh(enable);
     if (need_refresh) {
-      event_handler_->Refresh();
+      event_handler_->Refresh(kClientRefresh);
     }
   }
 
@@ -1967,7 +1960,7 @@ void DisplayBuiltIn::HandleQsyncPostCommit() {
       needs_avr_update_.reset();
     } else if (needs_avr_update_.any()) {
       validated_ = false;
-      event_handler_->Refresh();
+      event_handler_->Refresh(kClientRefresh);
     }
   } else if (qsync_mode_ == kQSyncModeNone) {
     needs_avr_update_.reset();
@@ -2019,7 +2012,7 @@ void DisplayBuiltIn::PollLedDriver() {
       break;
     }
     if (i == max_iteration) {
-      DLOGE("Exceeding Max Iteration. Not able to program the calibration node");
+      DLOGW("Exceeding Max Iteration. Not able to program the calibration node");
       return;
     }
     usleep(10 * 1000);
@@ -2124,7 +2117,7 @@ DisplayError DisplayBuiltIn::SetDisplayState(DisplayState state, bool teardown,
   }
 
   if (pending_power_state_ != kPowerStateNone) {
-    event_handler_->Refresh();
+    event_handler_->Refresh(kClientRefresh);
   }
 
   // Must only happen after NullCommit and get applied in next frame
@@ -2215,7 +2208,7 @@ DisplayError DisplayBuiltIn::SetDisplayMode(uint32_t mode) {
 
   // Request for a new draw cycle. New display mode will get applied on next draw cycle.
   // New idle time will get configured as part of this.
-  event_handler_->Refresh();
+  event_handler_->Refresh(kClientRefresh);
 
   return error;
 }
@@ -2438,7 +2431,7 @@ bool DisplayBuiltIn::IdleTimeout() {
   }
 
   validated_ = false;
-  event_handler_->Refresh();
+  event_handler_->Refresh(kClientRefresh);
   return true;
 }
 
@@ -2490,7 +2483,7 @@ void DisplayBuiltIn::PanelDead() {
     validated_ = false;
   }
   event_handler_->HandleEvent(kPanelDeadEvent);
-  event_handler_->Refresh();
+  event_handler_->Refresh(kClientRefresh);
 }
 
 // HWEventHandler overload, not DisplayBase
@@ -2669,7 +2662,7 @@ DisplayError DisplayBuiltIn::DppsProcessOps(enum DppsOps op, void *payload, size
       enable = *(reinterpret_cast<bool *>(payload));
       dpps_info_.disable_pu_ = !enable;
       ControlPartialUpdate(enable, kPuDppsClient);
-      event_handler_->Refresh();
+      event_handler_->Refresh(kClientRefresh);
       {
         ClientLock lock(disp_mutex_);
         validated_ = false;
@@ -3109,7 +3102,7 @@ DisplayError DisplayBuiltIn::SetQSyncMode(QSyncMode qsync_mode) {
   qsync_mode_ = qsync_mode;
   needs_avr_update_.set(kUpdateAVRModeFlag);
   validated_ = false;
-  event_handler_->Refresh();
+  event_handler_->Refresh(kClientRefresh);
   return kErrorNone;
 }
 
@@ -3427,7 +3420,7 @@ DisplayError DisplayBuiltIn::UpdateTransferTime(uint32_t transfer_time) {
     DisplayBase::ReconfigureDisplay();
   }
 
-  event_handler_->Refresh();
+  event_handler_->Refresh(kClientRefresh);
 
   return error;
 }
@@ -3938,6 +3931,22 @@ int DisplayBuiltIn::SetDemuraIntfStatus(bool enable, int current_idx) {
       return ret;
     }
   }
+
+  if (!abc_prop_){
+    GenericPayload refresh_pl;
+    int32_t *need_screen_refresh = nullptr;
+    int rc = refresh_pl.CreatePayload<int32_t>(need_screen_refresh);
+    if (rc) {
+      DLOGE("Failed to create payload for need_screen_refresh, error = %d", rc);
+      return rc;
+    }
+    rc = demura_->GetParameter(kDemuraFeatureParamNeedScreenRefresh, &refresh_pl);
+    if (rc) {
+      DLOGE("Failed to get need screen refresh, error %d", rc);
+      return rc;
+    }
+    demura_need_screen_refresh_ = (*need_screen_refresh != 0);
+  }
   demura_current_idx_ = current_idx;
   DLOGI("Demura is now %s and current index is %d ", enable ? "Enabled" : "Disabled", current_idx);
   return ret;
@@ -3986,15 +3995,25 @@ void DisplayBuiltIn::HandleLSR_SSREvent(LSR_SSREventType lsr_ssr_event) {
     lsr_first_commit_ = true;
   }
   DLOGI("Handle %s event", (event == kLsr_SsrStart) ? "LSR SSR Start" : "LSR SSR End");
-  is_lsr_ssr_active_ = (event == kLsr_SsrStart);
-  dpu_core_mux_->SetSSRState(is_lsr_ssr_active_);
 
   if (!event_handler_) {
     DLOGW("Event handler is null");
     return;
   }
 
+  // During LSR-SSR end, set ssr_end_in_progress_ before PerformSubsystemRestart so that
+  // HandlePendingVSyncEnable defers vsync re-enable. The CRTC is not yet active enough
+  // for drmWaitVBlank immediately after NullCommit. ConcurrencyMgr will explicitly
+  // re-enable vsync after PerformSubsystemRestart completes.
+  if (event == kLsr_SsrEnd) {
+    ssr_end_in_progress_ = true;
+  }
+
   event_handler_->HandleEvent(event);
+
+  if (event == kLsr_SsrEnd) {
+    ssr_end_in_progress_ = false;
+  }
 
   {
     ClientLock lock(disp_mutex_);
@@ -4003,7 +4022,7 @@ void DisplayBuiltIn::HandleLSR_SSREvent(LSR_SSREventType lsr_ssr_event) {
   }
 
   if (event == kLsr_SsrEnd) {
-    event_handler_->Refresh();
+    event_handler_->Refresh(kClientRefresh);
   }
 }
 
@@ -4015,15 +4034,34 @@ void DisplayBuiltIn::HandleSSREvent(SSREventType ssr_event) {
     lsr_first_commit_ = true;
   }
   DLOGI("Handle %s event", (event == kSsrStart) ? "SSR Start" : "SSR End");
-  is_ssr_active_ = (event == kSsrStart);
-  dpu_core_mux_->SetSSRState(is_ssr_active_);
+
+  // Notify DemuraTn on SSR triggered.
+  if (is_ssr_active_ && demuratn_ && demuratn_enabled_) {
+    GenericPayload payload;
+    int ret = demuratn_->SetParameter(kDemuraTnCoreUvmParamSsrEvent, payload);
+    if (ret) {
+      DLOGW("Failed to notify DemuraTn of SSR event, ret %d", ret);
+    }
+  }
 
   if (!event_handler_) {
     DLOGW("Event handler is null");
     return;
   }
 
+  // During SSR end, set ssr_end_in_progress_ before PerformSubsystemRestart so that
+  // HandlePendingVSyncEnable defers vsync re-enable. The CRTC is not yet active enough
+  // for drmWaitVBlank immediately after NullCommit. ConcurrencyMgr will explicitly
+  // re-enable vsync after PerformSubsystemRestart completes.
+  if (event == kSsrEnd) {
+    ssr_end_in_progress_ = true;
+  }
+
   event_handler_->HandleEvent(event);
+
+  if (event == kSsrEnd) {
+    ssr_end_in_progress_ = false;
+  }
 
   {
     ClientLock lock(disp_mutex_);
@@ -4032,7 +4070,7 @@ void DisplayBuiltIn::HandleSSREvent(SSREventType ssr_event) {
   }
 
   if (event == kSsrEnd) {
-    event_handler_->Refresh();
+    event_handler_->Refresh(kClientRefresh);
   }
 }
 
@@ -4113,7 +4151,7 @@ DisplayError DisplayBuiltIn::PostHandleSecureEvent(SecureEvent secure_event) {
   }
   if (secure_event == kTUITransitionEnd) {
     comp_manager_->PostHandleSecureEvent(display_comp_ctx_, secure_event);
-    event_handler_->Refresh();
+    event_handler_->Refresh(kClientRefresh);
   }
   return kErrorNone;
 }
@@ -4878,7 +4916,7 @@ DisplayError DisplayBuiltIn::PerformCacConfig(CacConfig config, bool enable) {
   enable_cac_ = enable;
   cac_config_ = config;
   validated_ = false;
-  event_handler_->Refresh();
+  event_handler_->Refresh(kClientRefresh);
 
   return kErrorNone;
 }
@@ -4945,7 +4983,7 @@ DisplayError DisplayBuiltIn::EnableCopr(bool en) {
   if (ret) {
     DLOGW("Failed to enable COPR ret %d", ret);
   } else {
-    event_handler_->Refresh();
+    event_handler_->Refresh(kClientRefresh);
     copr_enabled_ = en;
   }
 
@@ -5272,7 +5310,7 @@ DisplayError DisplayBuiltIn::SetAvrStepFpsState(uint32_t index, bool enable) {
 
   needs_avr_update_.set(kUpdateAVRStepFpsFlag);
   validated_ = false;
-  event_handler_->Refresh();
+  event_handler_->Refresh(kClientRefresh);
 
   return kErrorNone;
 }
@@ -5295,7 +5333,7 @@ DisplayError DisplayBuiltIn::SetAVRStepState(bool enable) {
   avr_step_enabled_ = enable;
   needs_avr_update_.set(kUpdateAVRStepFlag);
   validated_ = false;
-  event_handler_->Refresh();
+  event_handler_->Refresh(kClientRefresh);
   DLOGI("AVR Step state set to %d successfully", avr_step_enabled_);
 
   return kErrorNone;
@@ -5871,22 +5909,8 @@ DisplayError DisplayBuiltIn::HandleDemuraScreenRefresh() {
       return kErrorParameters;
     }
 
-    GenericPayload pl;
-    int32_t *need_screen_refresh = nullptr;
-    int rc = 0;
-    if ((rc = pl.CreatePayload<int32_t>(need_screen_refresh))) {
-      DLOGE("Failed to create payload for need_screen_refresh, error = %d", rc);
-      return kErrorParameters;
-    }
-
-    rc = demura_->GetParameter(kDemuraFeatureParamNeedScreenRefresh, &pl);
-    if (rc) {
-      DLOGE("Failed to get need screen refresh, error %d", rc);
-      return kErrorParameters;
-    }
-
-    if (*need_screen_refresh) {
-      event_handler_->Refresh();
+    if (demura_need_screen_refresh_) {
+      event_handler_->Refresh(kClientRefresh);
     }
   }
 
@@ -6065,7 +6089,7 @@ DisplayError DisplayBuiltIn::TriggerDemuraOemPlugIn(void *data) {
   }
 
   // Trigger refresh, new config take effect
-  event_handler_->Refresh();
+  event_handler_->Refresh(kClientRefresh);
 
   DLOGI("Trigger demura oem plugin success");
   return kErrorNone;
@@ -6613,6 +6637,26 @@ DisplayError DisplayBuiltIn::SetQrtcFeatureConfig(int32_t type, void *data) {
   DisplayError ret = kErrorNone;
   int val = 0;
 
+  if (!qrtc_setup_completed_) {
+    int qrtc_prop = 0, qrtc_enable = 0;
+    Debug::Get()->GetProperty(ENABLE_QRTC, &qrtc_prop);
+    int disable_qrtc_prop = 0;
+    if (IsPrimaryDisplay()) {
+      Debug::Get()->GetProperty(DISABLE_QRTC_PRIMARY, &disable_qrtc_prop);
+    } else {
+      Debug::Get()->GetProperty(DISABLE_QRTC_SECONDARY, &disable_qrtc_prop);
+    }
+    qrtc_enable = qrtc_prop && (!disable_qrtc_prop);
+    if (qrtc_enable) {
+      DisplayError error = SetupQrtc();
+      if (error != kErrorNone) {
+        DLOGE("Failed to setup Qrtc on display %d-%d, Error %d", display_id_, display_type_, error);
+        comp_manager_->FreeQrtcFetchResources(display_id_);
+      }
+    }
+    qrtc_setup_completed_ = true;
+  }
+
   if (!data || !qrtc_) {
     DLOGE("data %pK qrtc_ %pK", data, qrtc_.get());
     return kErrorUndefined;
@@ -6799,8 +6843,7 @@ DisplayError DisplayBuiltIn::SetupQrtc() {
       *it = '_';
     }
   }
-  std::string observer = "qrtc";
-  ControlPartialUpdateLocked(false, observer);
+
   error = CreateDisplayEventProxyIntf(client_ctx_.hw_panel_info.panel_name, this, prop_intf_);
   if (error != kErrorNone) {
     DLOGW("Failed to initialize event proxy info");
@@ -6901,10 +6944,8 @@ DisplayError DisplayBuiltIn::SetupQrtc() {
   if (qrtc_force_nonsecure_buffer)
     qrtc_config_.is_buffer_secure = false;
 
-  int spr_prop_value = 0;
   int spr_bypass_prop_value = 0;
   int spr_disable_value = 0;
-  Debug::GetProperty(ENABLE_SPR, &spr_prop_value);
 
   if (IsPrimaryDisplay()) {
     Debug::Get()->GetProperty(DISABLE_SPR_PRIMARY, &spr_disable_value);
@@ -6914,7 +6955,7 @@ DisplayError DisplayBuiltIn::SetupQrtc() {
     Debug::GetProperty(ENABLE_SPR_BYPASS_SECONDARY, &spr_bypass_prop_value);
   }
 
-  if (spr_prop_value && !spr_disable_value && !spr_bypass_prop_value) {
+  if (spr_prop_value_ && !spr_disable_value && !spr_bypass_prop_value) {
     qrtc_config_.is_pentile_format = true;
   }
 
@@ -6930,6 +6971,7 @@ DisplayError DisplayBuiltIn::SetupQrtc() {
 
   if (SetupQrtcConfig(qrtc_config_) != kErrorNone) {
     DLOGE("Unable to setup Qrtc config on Display %d-%d", display_id_, display_type_);
+    qrtc_->Deinit();
     qrtc_.reset();
     qrtc_ = nullptr;
     ReleaseWBFromDisplay();
@@ -6938,6 +6980,7 @@ DisplayError DisplayBuiltIn::SetupQrtc() {
 
   if (SetupQrtcLayer() != kErrorNone) {
     DLOGE("Unable to setup Qrtc layer on Display %d-%d", display_id_, display_type_);
+    qrtc_->Deinit();
     qrtc_.reset();
     qrtc_ = nullptr;
     ReleaseWBFromDisplay();
@@ -6980,7 +7023,7 @@ DisplayError DisplayBuiltIn::SetQrtcState(int state) {
     return kErrorUndefined;
   }
 
-  if (state && !isSPREnabled()) {
+  if (state && spr_prop_value_ && !isSPREnabled()) {
     DLOGE("SPR is not Enabled!!!!!!");
     return kErrorUndefined;
   }
@@ -7187,8 +7230,85 @@ DisplayError DisplayBuiltIn::UpdateRgbHistogramRoi(const void *data) {
   return kErrorNone;
 }
 
+DisplayError DisplayBuiltIn::SetDynamicSPRMode(int state) {
+  DisplayError ret = kErrorNone;
+  int demura_config_index = 0;  //TBD: customer to update config_idx
+
+  if (!spr_prop_value_) {
+    return kErrorUndefined;
+  }
+
+  if (!state) {
+    if (qrtc_enabled_) {
+      ret = SetQrtcFeatureConfig(kTypeQrtcState, &state);
+      if (ret != kErrorNone) {
+        return ret;
+      }
+      dyn_spr_state_.qrtc_enabled = true;
+    }
+
+    if (demuratn_enabled_) {
+      ret = SetPanelFeatureConfig(kTypeDemuraTnEventsCtrl, &state);
+      if (ret != kErrorNone) {
+        return ret;
+      }
+      dyn_spr_state_.demuratn_enabled = true;
+    }
+
+    if (demura_intended_ && demura_dynamic_enabled_) {
+      ret = SetDemuraState(state, demura_config_index);
+      if (ret != kErrorNone) {
+        return ret;
+      }
+      dyn_spr_state_.demura_enabled = true;
+    }
+
+    ret = SetSPRState(state);
+    if (ret != kErrorNone) {
+      return ret;
+    }
+  } else {
+    ret = SetSPRState(state);
+    if (ret != kErrorNone) {
+      return ret;
+    }
+
+    if (dyn_spr_state_.demura_enabled) {
+      ret = SetDemuraState(state, demura_config_index);
+      if (ret != kErrorNone) {
+        return ret;
+      }
+      dyn_spr_state_.demura_enabled = false;
+    }
+
+    if (dyn_spr_state_.demuratn_enabled) {
+      ret = SetPanelFeatureConfig(kTypeDemuraTnEventsCtrl, &state);
+      if (ret != kErrorNone) {
+        return ret;
+      }
+      dyn_spr_state_.demuratn_enabled = false;
+    }
+
+    if (dyn_spr_state_.qrtc_enabled) {
+      ret = SetQrtcFeatureConfig(kTypeQrtcState, &state);
+      if (ret != kErrorNone) {
+        return ret;
+      }
+      dyn_spr_state_.qrtc_enabled = false;
+    }
+  }
+
+  return kErrorNone;
+}
+
+
 DisplayError DisplayBuiltIn::SetSPRState(int state) {
   ClientLock lock(disp_mutex_);
+  if (!active_) {
+    DLOGW("Invalid display state = %d on display %d-%d. Panel must be on.", state_, display_id_,
+          display_type_);
+    return kErrorNone;
+  }
 
   if (spr_ == nullptr) {
     DLOGE("invalid SPR interface");
@@ -7216,7 +7336,7 @@ DisplayError DisplayBuiltIn::SetSPRState(int state) {
   }
 
   spr_enable_ = (bool)state;
-  DLOGI("SPR status %d\n", spr_enable_);
+  DLOGI("Set SPR state to %d\n", spr_enable_);
 
   DisablePartialUpdateOneFrameInternal();
 
@@ -7229,7 +7349,7 @@ DisplayError DisplayBuiltIn::SetSPRState(int state) {
   }
 
   avoid_qsync_mode_change_ = true;
-  event_handler_->Refresh();
+  event_handler_->Refresh(kClientRefresh);
 
   return kErrorNone;
 }
@@ -7240,9 +7360,7 @@ bool DisplayBuiltIn::isSPREnabled() {
     return kErrorUndefined;
   }
 
-  int value = 0;
-  Debug::Get()->GetProperty(ENABLE_SPR, &value);
-  if (value == 0) {
+  if (spr_prop_value_ == 0) {
     return false;
   }
 
@@ -7261,6 +7379,24 @@ bool DisplayBuiltIn::isSPREnabled() {
   }
 
   return enable ? true : false;
+}
+
+DisplayError DisplayBuiltIn::GetDisplayViewMode(SDMDisplayViewMode *view_mode) {
+  if (!client_ctx_.hw_panel_info.is_lsr_display && !IsGpuLsrVariant()) {
+    *view_mode = kViewModeNone;
+    return kErrorNone;
+  }
+
+  if (client_ctx_.hw_panel_info.is_monocular_display) {
+    *view_mode = kViewModeMonocular;
+  } else {
+    *view_mode = kViewModeBinocular;
+  }
+  return kErrorNone;
+}
+
+DisplayError DisplayBuiltIn::SetDisplayPoseLatchOffset(int64_t time_ns) {
+  return hw_intf_->SetDisplayPoseLatchOffset(time_ns);
 }
 
 }  // namespace sdm

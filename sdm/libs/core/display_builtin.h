@@ -180,6 +180,12 @@ class QrtcScreenRefreshImp : public qrtc::QrtcScreenRefreshIntf {
   std::mutex lock_;
 };
 
+struct FeatureStateInfo {
+  bool demura_enabled = false;
+  bool demuratn_enabled = false;
+  bool qrtc_enabled = false;
+};
+
 class DisplayBuiltIn : public DisplayBase,
                        HWEventHandler,
                        DppsPropIntf,
@@ -254,7 +260,7 @@ class DisplayBuiltIn : public DisplayBase,
   DisplayError UpdateTransferTime(uint32_t transfer_time) override;
   DisplayError RetrieveDemuraTnFiles() override;
   DisplayError SetDemuraState(int state, int demura_idx) override;
-  DisplayError SetSPRState(int state) override;
+  DisplayError SetDynamicSPRMode(int state) override;
   DisplayError SetDemuraConfig(int demura_idx) override;
   DisplayError PerformCacConfig(CacConfig config, bool enable) override;
   DisplayError SetDynamicCacConfig(DynamicCacV2Config config, bool enable) override;
@@ -428,6 +434,9 @@ class DisplayBuiltIn : public DisplayBase,
   DisplayError SetupRgbHistogram();
   DisplayError UpdateRgbHistogramRoi(const void *data) override;
   bool isSPREnabled();
+  DisplayError GetDisplayViewMode(SDMDisplayViewMode *view_mode) override;
+  DisplayError SetDisplayPoseLatchOffset(int64_t time_ns) override;
+  DisplayError SetSPRState(int state);
 
   const uint32_t kPuTimeOutMs = 1000;
   std::map<uint32_t, std::vector<HWEvent>> event_list_;
@@ -463,6 +472,7 @@ class DisplayBuiltIn : public DisplayBase,
   snapdragoncolor::ColorModeList stc_color_modes_ = {};
 
   std::shared_ptr<SPRIntf> spr_ = nullptr;
+  int spr_prop_value_ = 0;
   bool needs_validate_on_pu_enable_ = false;
   bool enable_qsync_idle_ = false;
   uint32_t pending_cycles_for_poms_setup_ = 0;
@@ -479,6 +489,7 @@ class DisplayBuiltIn : public DisplayBase,
   bool demura_intended_ = false;
   bool demura_dynamic_enabled_ = true;
   int demura_current_idx_ = -1;
+  bool demura_need_screen_refresh_ = false;
   const std::string kDemuraTnUserCtrlFile = "/mnt/vendor/persist/display/demuratn_user_ctrl";
   std::shared_ptr<DemuraTnCleanupIntf> demuratn_cleanup_intf_;
   bool demuratn_user_disabled_ = false;
@@ -540,6 +551,7 @@ class DisplayBuiltIn : public DisplayBase,
   std::unique_ptr<qrtc::QrtcFeatureIntf> qrtc_ = nullptr;
   std::vector<Layer> qrtc_layer_ = {};
   qrtc::QrtcFeatureConfig qrtc_config_;
+  bool qrtc_setup_completed_ = false;
 
   friend class PuSubjectIntfImpl;
   std::unique_ptr<PuSubjectIntf> pu_subject_ = nullptr;
@@ -556,6 +568,7 @@ class DisplayBuiltIn : public DisplayBase,
   std::shared_ptr<rgb_histogram::RgbHistManagerIntf> rgb_hist_manager_intf_ = nullptr;
   LayerRect rgb_hist_roi_ = {};
   std::string kRgbHistogramClient_ = "rgb_histogram_client";
+  struct FeatureStateInfo dyn_spr_state_ = {};
 };
 
 }  // namespace sdm

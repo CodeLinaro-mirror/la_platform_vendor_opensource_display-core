@@ -361,6 +361,18 @@ class ConcurrencyMgr : public SDMDisplaySideBandIntf,
     }
   }
 
+  void AcquireDisplayLock(uint64_t display, bool release_lock) override {
+    if (display >= kNumDisplays) {
+      return;
+    }
+
+    if (!release_lock) {
+      locker_[display].Lock();
+    } else {
+      locker_[display].Unlock();
+    }
+  }
+
   int GetProperty(const char *property_name, char *value) override;
   int GetProperty(const char *property_name, int *value) override;
 
@@ -480,7 +492,7 @@ class ConcurrencyMgr : public SDMDisplaySideBandIntf,
   GetClientTargetProperty(Display display,
                           SDMClientTargetProperty *outClientTargetProperty);
   DisplayError SetDemuraState(Display display, int32_t state, int32_t demura_idx);
-  DisplayError SetSPRState(Display display, int32_t state);
+  DisplayError SetDynamicSPRMode(Display display, int32_t state);
   DisplayError SetDemuraConfig(Display display, int32_t demura_idx);
 
   DisplayError SetDisplayedContentSamplingEnabled(Display display, bool enabled,
@@ -497,6 +509,8 @@ class ConcurrencyMgr : public SDMDisplaySideBandIntf,
   DisplayError SetDisplayElapseTime(Display display, uint64_t time);
   DisplayError SetDisplayDeviceConfig(Display display,
                                       SDMDisplayDeviceConfig sdm_display_device_config);
+  DisplayError GetDisplayViewMode(Display display, SDMDisplayViewMode *view_mode);
+  DisplayError SetDisplayPoseLatchOffset(Display display, int64_t time_ns);
 
   DisplayError SetCameraSmoothInfo(SDMCameraSmoothOp op, int32_t fps) override;
   DisplayError NotifyTUIDone(int ret, int disp_id,
@@ -516,7 +530,7 @@ class ConcurrencyMgr : public SDMDisplaySideBandIntf,
   virtual DisplayError NotifyCwbDone(int dpy_index, int32_t status,
                                      uint64_t handle_id);
   virtual int NotifyIdleStatus(bool idle_status);
-  virtual void PerformSubsystemRestart(bool start);
+  virtual void PerformSubsystemRestart(bool start, HWSSRType type = kSSR);
 
   DisplayError SetVsyncEnabled(uint64_t display, bool enabled);
   DisplayError GetDozeSupport(Display display, int32_t *out_support);
@@ -524,6 +538,7 @@ class ConcurrencyMgr : public SDMDisplaySideBandIntf,
                                  std::vector<int32_t> *out_configs);
   DisplayError GetVsyncPeriod(Display disp, uint32_t *vsync_period);
   void Refresh(uint64_t display);
+  void OnSelfRefresh(uint64_t display);
   void TriggerTimeoutOnBuiltins();
 
   DisplayError GetDisplayVsyncPeriod(Display display,
@@ -544,7 +559,10 @@ class ConcurrencyMgr : public SDMDisplaySideBandIntf,
                                       SDMParcel *output_parcel);
 
   bool IsClientConnected() { return client_connected_; }
-  Display GetVsyncSource() override { return vsync_source_; }
+  Display GetVsyncSource() override {
+    std::lock_guard<std::mutex> lock(vsync_source_lock_);
+    return vsync_source_;
+  }
   bool VsyncCallbackRegistered() override { return client_connected_; }
   DisplayError SetupVRRConfig(uint64_t display_id);
   DisplayError NotifyExpectedPresent(Display display, uint64_t expected_present_time,
@@ -566,6 +584,7 @@ class ConcurrencyMgr : public SDMDisplaySideBandIntf,
   DisplayError ClearBuffersMappedToLayer(uint64_t display, LayerId layer_id,
                                          const SnapHandle *layerBuffer);
   DisplayError SetRgbHistObserverConfig(Display display, bool state, void *data);
+  DisplayError SetPaHistCollection(Display display, bool enable);
   DisplayError SetQrtcFeatureConfig(Display display, int32_t type, void *data);
 
   void SetPrimaryConnected(bool state) { primary_connected_ = state; }
@@ -578,7 +597,7 @@ class ConcurrencyMgr : public SDMDisplaySideBandIntf,
   static shared_ptr<Fence> retire_fence_[kNumDisplays];
   static int commit_error_[kNumDisplays];
 
-private:
+ private:
   static const int kExternalConnectionTimeoutMs = 500;
   static const int kCommitDoneTimeoutMs = 100;
   static const int kDenomNstoMs = 1000000;
@@ -598,6 +617,7 @@ private:
   void SendHotplug(Display display, bool state);
   DisplayError Hotplug(Display display, bool state);
   void SendRefresh(Display display);
+  void SelfRefreshThread(uint32_t display_idx);
 
   DisplayError GetConfigCount(uint64_t disp_id, uint32_t *count);
   DisplayError GetActiveConfigIndex(uint64_t disp_id, uint32_t *config);
@@ -674,6 +694,8 @@ private:
   bool IsEPTSupported();
   void SendFeatenablerCommand(FeatenablerCommand cmd);
 
+  Display SelectVsyncSource();  // Returns best usable VSync source; kNumDisplays if none.
+
   CoreInterface *core_intf_ = nullptr;
   SDMCompositorCallbacks callbacks_{};
   BufferAllocator *buffer_allocator_ = nullptr;
@@ -699,6 +721,13 @@ private:
       pending_refresh_; // Displays waiting to get refreshed
   std::bitset<kNumDisplays>
       client_pending_refresh_; // compositor refresh pending
+
+  std::thread self_refresh_thread_[kNumDisplays];
+  std::mutex self_refresh_mutex_[kNumDisplays];
+  std::condition_variable self_refresh_cv_[kNumDisplays];
+  uint32_t self_refresh_count_[kNumDisplays] = {};  // pending refresh requests
+  bool self_refresh_exit_[kNumDisplays] = {};
+  bool self_refresh_thread_started_[kNumDisplays] = {};
 
   bool async_vds_creation_ = false;
   bool tui_state_transition_[kNumDisplays] = {};
@@ -744,6 +773,10 @@ private:
   std::shared_ptr<ISnapMapper> snapmapper_ = nullptr;
 
   bool ssr_active_ = false;
+  bool allow_seccam_concurrency_ = false;
+
+  std::mutex vsync_source_lock_;  // Serializes vsync_source_ access.
+  std::mutex vsync_lock_;         // Serialize SetVsyncEnabled() call for multiple displays.
 };
 } // namespace sdm
 
