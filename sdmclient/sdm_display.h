@@ -415,7 +415,6 @@ public:
                                                     uint32_t *out_data_size,
                                                     uint8_t *out_data);
   virtual DisplayError SetBLScale(uint32_t level) { return kErrorNotSupported; }
-  virtual void PostPowerMode();
   virtual SDMPowerMode GetPendingPowerMode() { return pending_power_mode_; }
   virtual void SetPendingPowerMode(SDMPowerMode mode) {
     pending_power_mode_ = mode;
@@ -479,7 +478,7 @@ public:
   }
   virtual DisplayError RetrieveDemuraTnFiles() { return kErrorNotSupported; }
   virtual DisplayError SetDemuraState(int state, int demura_idx) { return kErrorNotSupported; }
-  virtual DisplayError SetSPRState(int state) { return kErrorNotSupported; }
+  virtual DisplayError SetDynamicSPRMode(int state) { return kErrorNotSupported; }
   virtual DisplayError SetDemuraConfig(int demura_idx) {
     return kErrorNotSupported;
   }
@@ -553,11 +552,16 @@ public:
   virtual DisplayError SetRgbHistObserverConfig(bool state, void *data) {
     return kErrorNotSupported;
   }
+  virtual DisplayError SetPaHistCollection(bool enable) { return kErrorNotSupported; }
   virtual DisplayError ProcessColorFeatureOps(DisplayColorOps ops, void *payload) {
     return kErrorNotSupported;
   }
   DisplayError GetDisplayViewMode(SDMDisplayViewMode *view_mode);
   virtual DisplayError PerformSelfRefresh();
+  DisplayError SetDisplayPoseLatchOffset(int64_t time_ns);
+  DisplayError SetSSRState(bool active, HWSSRType type) {
+    return display_intf_->SetSSRState(active, type);
+  }
 
  protected:
   static uint32_t throttling_refresh_rate_;
