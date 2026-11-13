@@ -23,10 +23,10 @@
 */
 
 /*
-* ​Changes from Qualcomm Innovation Center, Inc. are provided under the following license:
-* Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
-* SPDX-License-Identifier: BSD-3-Clause-Clear
-*/
+ * Changes from Qualcomm Technologies, Inc. are provided under the following license:
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+ * SPDX-License-Identifier: BSD-3-Clause-Clear
+ */
 
 #include <stdio.h>
 #include <malloc.h>
@@ -1950,7 +1950,7 @@ DisplayError DisplayBase::PostCommit() {
   // Handle pending vsync enable if any after the commit
   error = HandlePendingVSyncEnable(retire_fence_);
   if (error != kErrorNone) {
-    return error;
+    DLOGW("HandlePendingVSyncEnable failed, ignore it");
   }
 
   comp_manager_->SetSafeMode(false);

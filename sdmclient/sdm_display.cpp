@@ -1742,7 +1742,9 @@ DisplayError SDMDisplay::PostPrepareLayerStack(uint32_t *out_num_types,
 
   validate_done_ = true;
 
-  return ((*out_num_types > 0) ? kErrorNeedsCommit : kErrorNone);
+  return ((layer_requests_.size() && has_client_composition_) || layer_changes_.size())
+             ? kErrorNeedsCommit
+             : kErrorNone;
 }
 
 DisplayError SDMDisplay::AcceptDisplayChanges() {
