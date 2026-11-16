@@ -780,7 +780,8 @@ DisplayError HWDeviceDRM::Deinit() {
     drm_atomic_intf_->Perform(sde_drm::DRMOps::CRTC_SET_VM_REQ_STATE, token_.crtc_id,
                               sde_drm::DRMVMRequestState::RELEASE);
 #endif
-    int ret = NullCommit(true /* synchronous */, false /* retain_planes */);
+    int ret = NullCommit(true /* synchronous */, false /* retain_planes */,
+                         false /* request_pageflip */);
     if (ret) {
       DLOGE("Commit failed with error: %d", ret);
       err = kErrorHardware;
@@ -1406,7 +1407,8 @@ DisplayError HWDeviceDRM::PowerOn(const HWQosData &qos_data, SyncPoints *sync_po
       is_synchronous = false;
     }
   }
-  int ret = NullCommit(is_synchronous, true /* retain_planes */);
+  int ret = NullCommit(is_synchronous, true /* retain_planes */,
+                       false /* request_pageflip */);
   if (ret) {
     DLOGE("Failed with error: %d", ret);
     return kErrorHardware;
@@ -1474,7 +1476,8 @@ DisplayError HWDeviceDRM::PowerOff(bool teardown, SyncPoints *sync_points) {
   if (hw_panel_info_.dpu_ctl_op_sync) {
     is_synchronous = true;
   }
-  int ret = NullCommit(is_synchronous, false /* retain_planes */);
+  int ret = NullCommit(is_synchronous, false /* retain_planes */,
+                       false /* request_pageflip */);
   if (ret) {
     DLOGE(
         "Failed with error: %d, dynamic_fps=%d, seamless_mode_switch_=%d, vrefresh_=%d,"
@@ -1553,7 +1556,8 @@ DisplayError HWDeviceDRM::PrepareColorShutdown() {
     return kErrorNone;
   }
 
-  int ret = NullCommit(true /* synchronous */, true /* retain_planes */);
+  int ret = NullCommit(true /* synchronous */, true /* retain_planes */,
+                       false /* request_pageflip */);
   if (ret) {
     DLOGE("Color shutdown commit failed with error %d, crtc=%u", ret, token_.crtc_id);
     return kErrorHardware;
@@ -1595,7 +1599,8 @@ DisplayError HWDeviceDRM::Doze(const HWQosData &qos_data, SyncPoints *sync_point
   if (hw_panel_info_.dpu_ctl_op_sync && core_id_ != 0) {
     is_synchronous = true;
   }
-  int ret = NullCommit(is_synchronous, true /* retain_planes */);
+  int ret = NullCommit(is_synchronous, true /* retain_planes */,
+                       false /* request_pageflip */);
   if (ret) {
     DLOGE("Failed with error: %d", ret);
     return kErrorHardware;
@@ -1644,7 +1649,8 @@ DisplayError HWDeviceDRM::DozeSuspend(const HWQosData &qos_data, SyncPoints *syn
   if (hw_panel_info_.dpu_ctl_op_sync && core_id_ != 0) {
     is_synchronous = true;
   }
-  int ret = NullCommit(is_synchronous, true /* retain_planes */);
+  int ret = NullCommit(is_synchronous, true /* retain_planes */,
+                       false /* request_pageflip */);
   if (ret) {
     DLOGE("Failed with error: %d", ret);
     return kErrorHardware;
@@ -2508,7 +2514,8 @@ DisplayError HWDeviceDRM::Flush(HWLayersInfo *hw_layers_info) {
     DLOGI("Tearing down the CWB topology");
   }
 
-  int ret = NullCommit(sync_commit /* synchronous */, false /* retain_planes*/);
+  int ret = NullCommit(sync_commit /* synchronous */, false /* retain_planes */,
+                       true /* request_pageflip */);
   if (ret) {
     DLOGE("failed with error %d", ret);
     return kErrorHardware;
@@ -3377,7 +3384,8 @@ void HWDeviceDRM::AddDimLayerIfNeeded() {
   }
 }
 
-DisplayError HWDeviceDRM::NullCommit(bool synchronous, bool retain_planes) {
+DisplayError HWDeviceDRM::NullCommit(bool synchronous, bool retain_planes,
+                                     bool request_pageflip) {
   DTRACE_SCOPED();
   AddDimLayerIfNeeded();
   drm_atomic_intf_->Perform(DRMOps::NULL_COMMIT_PANEL_FEATURES, 0 /* argument is not used */);
@@ -3386,7 +3394,8 @@ DisplayError HWDeviceDRM::NullCommit(bool synchronous, bool retain_planes) {
     drm_atomic_intf_->Perform(DRMOps::CRTC_SET_FLUSH_SYNC_EN, token_.crtc_id, 0);
   }
 
-  int ret = drm_atomic_intf_->Commit(synchronous , retain_planes, pflip_user_data_);
+  void *user_data = request_pageflip ? pflip_user_data_ : nullptr;
+  int ret = drm_atomic_intf_->Commit(synchronous, retain_planes, user_data);
   if (ret) {
     DLOGE("failed with error %d, crtc=%u", ret, token_.crtc_id);
     return kErrorHardware;
