@@ -1792,6 +1792,10 @@ DisplayError ConcurrencyMgr::SetDisplayBrightness(Display display, float brightn
     return kErrorParameters;
   }
 
+  if (disable_set_display_brightness_) {
+    return kErrorNotSupported;
+  }
+
   return (INT32(sdm_display_[display]->SetPanelBrightness(brightness)))
              ? kErrorNotSupported
              : kErrorNone;
